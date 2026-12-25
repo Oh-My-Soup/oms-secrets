@@ -1,0 +1,549 @@
+//! Integration tests for `[P1-26]` reversible HMAC-keyed `SecretObfuscator` and capability-gated
+//! `deobfuscate_tool_arguments`.
+
+use std::collections::BTreeMap;
+
+use oms_contracts::{
+    BranchId, CapabilitySpec, ContentBlock, LogicalCallId, NetworkProtocol, RedirectPolicy,
+    RelativeResourcePath, ResourceHandleId, SecretHandleId, SessionId, ToolInvocation, ToolOutcome,
+    ToolOutput, ToolResultBlock, TurnId,
+};
+use oms_secrets::{
+    DeobfuscationSink, RuleAction, SecretAllowlist, SecretKind, SecretObfuscator,
+    SecretPlaceholder, SecretRule, SecretValue, SecretsConfig, SecretsError, SessionHmacKey,
+    TargetCapability, ZeroizingBytes, deobfuscate_tool_arguments,
+};
+use serde_json::json;
+
+fn synthetic_openai_key() -> String {
+    format!("{}{}", "sk-proj-", "FakeOpenAiFixtureKey0123456789ABCDEF")
+}
+
+fn synthetic_aws_access_key() -> String {
+    format!("{}{}", "AKIA", "0000FAKEEXAMPLE1")
+}
+
+fn synthetic_pem_private_key() -> String {
+    [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "MIIEFAKEFIXTURE0123456789abcdefghijklmnopqrstuvwxyz+/==",
+        "9876543210FAKEFIXTUREabcdefghijklmnopqrstuvwxyz012345==",
+        "-----END RSA PRIVATE KEY-----",
+    ]
+    .join("\n")
+}
+
+fn synthetic_db_password() -> String {
+    "DbPass%23Fake9876Fixture!".to_owned()
+}
+
+#[test]
+fn lossless_file_edit_round_trip_restores_exact_secret_bytes_across_multiline_and_special_chars() {
+    let openai_key = synthetic_openai_key();
+    let aws_key = synthetic_aws_access_key();
+    let pem_key = synthetic_pem_private_key();
+    let db_pass = synthetic_db_password();
+
+    let original_file = format!(
+        "# App deployment config\n\
+         APP_PORT=8080\n\
+         OPENAI_API_KEY=\"{openai_key}\"\n\
+         AWS_ACCESS_KEY_ID={aws_key}\n\
+         DATABASE_URL=postgres://app_user:{db_pass}@db.internal:5432/prod\n\
+         TLS_KEY=\"\"\"\n\
+         {pem_key}\n\
+         \"\"\"\n"
+    );
+
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let obfuscated = obfuscator
+        .obfuscate_file_read("deploy/.env", &original_file)
+        .unwrap();
+
+    // Model NEVER sees any raw secret bytes.
+    assert!(obfuscated.replacements_made >= 4);
+    assert!(!obfuscated.text.contains(&openai_key));
+    assert!(!obfuscated.text.contains(&aws_key));
+    assert!(!obfuscated.text.contains(&db_pass));
+    assert!(!obfuscated.text.contains("BEGIN RSA PRIVATE KEY"));
+    assert!(obfuscated.text.contains("OMS_SECRET_OPENAI_"));
+    assert!(obfuscated.text.contains("OMS_SECRET_AWS_KEY_"));
+    assert!(obfuscated.text.contains("OMS_SECRET_URL_PASS_"));
+    assert!(obfuscated.text.contains("OMS_SECRET_PRIVATE_KEY_"));
+
+    // Re-obfuscating already-obfuscated text is strictly idempotent.
+    let second_pass = obfuscator.obfuscate_text(&obfuscated.text).unwrap();
+    assert_eq!(second_pass.text, obfuscated.text);
+    assert_eq!(second_pass.replacements_made, 0);
+
+    // Model edits APP_PORT=8080 -> APP_PORT=9090 while preserving every placeholder verbatim.
+    let model_edited = obfuscated.text.replace("APP_PORT=8080", "APP_PORT=9090");
+    let write_args = json!({
+        "path": "deploy/.env",
+        "old_string": obfuscated.text,
+        "new_string": model_edited,
+    });
+
+    let fs_write_cap = TargetCapability::for_file_write(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: Some(RelativeResourcePath::parse("deploy/.env").unwrap()),
+        max_write_bytes: Some(65_536),
+    })
+    .with_allowed_argument_fields(vec!["old_string".to_owned(), "new_string".to_owned()]);
+
+    let restored = deobfuscate_tool_arguments(&obfuscator, &write_args, &fs_write_cap).unwrap();
+    assert_eq!(restored.restored_count(), 8);
+    assert_eq!(restored.unknown_placeholders(), []);
+
+    // Debug/Display of DeobfuscatedArguments MUST redact all secrets.
+    let debug_rendered = format!("{restored:?}");
+    let display_rendered = format!("{restored}");
+    assert_eq!(display_rendered, "<redacted>");
+    assert!(debug_rendered.contains("<redacted>"));
+    assert!(!debug_rendered.contains(&openai_key));
+    assert!(!debug_rendered.contains(&aws_key));
+    assert!(!debug_rendered.contains(&db_pass));
+    assert!(!debug_rendered.contains("BEGIN RSA PRIVATE KEY"));
+
+    // Exact byte-for-byte restoration of both original and edited file contents.
+    let restored_json = restored.expose_value();
+    assert_eq!(restored_json["path"], "deploy/.env");
+    assert_eq!(restored_json["old_string"], original_file);
+    assert_eq!(
+        restored_json["new_string"],
+        original_file.replace("APP_PORT=8080", "APP_PORT=9090")
+    );
+}
+
+#[test]
+fn ephemeral_session_keys_produce_deterministic_tokens_within_session_and_distinct_tokens_across_sessions()
+ {
+    let secret = synthetic_openai_key();
+    let session_alpha =
+        SecretObfuscator::with_session_id(SessionId::new(10), SecretsConfig::default()).unwrap();
+    let session_beta =
+        SecretObfuscator::with_session_id(SessionId::new(20), SecretsConfig::default()).unwrap();
+
+    let first_alpha = session_alpha
+        .obfuscate_text(&format!("key={secret}"))
+        .unwrap();
+    let second_alpha = session_alpha
+        .obfuscate_text(&format!("repeat={secret}"))
+        .unwrap();
+    let first_beta = session_beta
+        .obfuscate_text(&format!("key={secret}"))
+        .unwrap();
+
+    assert_eq!(first_alpha.placeholders_used.len(), 1);
+    assert_eq!(
+        first_alpha.placeholders_used,
+        second_alpha.placeholders_used
+    );
+    assert_ne!(first_alpha.placeholders_used, first_beta.placeholders_used);
+}
+
+#[test]
+fn deobfuscation_refuses_disallowed_sinks_and_succeeds_for_authorized_sinks() {
+    let secret = synthetic_openai_key();
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let placeholder = obfuscator
+        .register_secret(
+            SecretValue::new(&secret).unwrap(),
+            SecretKind::OpenAiKey,
+            None,
+        )
+        .unwrap();
+    let args = json!({
+        "path": "config.env",
+        "content": format!("API_KEY={placeholder}"),
+    });
+
+    // CS-53 positive evidence: the exact same payload succeeds for authorized FsWrite and SecretUse.
+    let allowed_write = TargetCapability::from_capability(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    });
+    let write_ok = deobfuscate_tool_arguments(&obfuscator, &args, &allowed_write).unwrap();
+    assert_eq!(
+        write_ok.expose_value()["content"],
+        format!("API_KEY={secret}")
+    );
+
+    let allowed_secret_use = TargetCapability::for_brokered_secret(
+        CapabilitySpec::SecretUse {
+            secret_handle: SecretHandleId::new("oms-secrets:user:api:g1").unwrap(),
+            destination_origin: "https://api.example.com".to_owned(),
+            operation: "inject_header".to_owned(),
+        },
+        "https://API.EXAMPLE.COM/",
+    );
+    let broker_ok = deobfuscate_tool_arguments(&obfuscator, &args, &allowed_secret_use).unwrap();
+    assert_eq!(
+        broker_ok.expose_value()["content"],
+        format!("API_KEY={secret}")
+    );
+
+    // Every disallowed capability fails closed with DeobfuscationDenied.
+    let disallowed_caps = vec![
+        CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
+            allow_network: false,
+        },
+        CapabilitySpec::NetworkConnect {
+            origin: "https://evil.example".to_owned(),
+            protocol: NetworkProtocol::Https,
+            redirect_policy: RedirectPolicy::DenyAll,
+        },
+        CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new("workspace").unwrap(),
+            subpath: None,
+            constraints: oms_contracts::FsConstraints::default(),
+        },
+        CapabilitySpec::SessionRead {
+            session_scope: None,
+        },
+        CapabilitySpec::SessionAppend {
+            session_scope: None,
+        },
+        CapabilitySpec::ArtifactRead {
+            artifact_scope: None,
+        },
+        CapabilitySpec::Delegate {
+            delegatable: Vec::new(),
+            max_depth: 1,
+        },
+    ];
+
+    for cap in disallowed_caps {
+        let target = TargetCapability::from_capability(cap);
+        assert!(matches!(
+            deobfuscate_tool_arguments(&obfuscator, &args, &target),
+            Err(SecretsError::DeobfuscationDenied { .. })
+        ));
+    }
+
+    // Explicit disallowed sinks paired even with FsWrite MUST STILL FAIL CLOSED.
+    for denied_sink in [
+        DeobfuscationSink::ShellExec,
+        DeobfuscationSink::NetworkEgress,
+        DeobfuscationSink::LogOrTranscript,
+        DeobfuscationSink::ReadOnlyTool,
+    ] {
+        let mismatch = TargetCapability::for_sink(
+            denied_sink,
+            CapabilitySpec::FsWrite {
+                root_handle: ResourceHandleId::new("workspace").unwrap(),
+                subpath: None,
+                max_write_bytes: None,
+            },
+        );
+        assert!(matches!(
+            deobfuscate_tool_arguments(&obfuscator, &args, &mismatch),
+            Err(SecretsError::DeobfuscationDenied { .. })
+        ));
+    }
+
+    // SecretUse origin mismatch fails closed.
+    let wrong_origin = TargetCapability::for_brokered_secret(
+        CapabilitySpec::SecretUse {
+            secret_handle: SecretHandleId::new("oms-secrets:user:api:g1").unwrap(),
+            destination_origin: "https://api.example.com".to_owned(),
+            operation: "inject_header".to_owned(),
+        },
+        "https://attacker.example",
+    );
+    assert!(matches!(
+        deobfuscate_tool_arguments(&obfuscator, &args, &wrong_origin),
+        Err(SecretsError::DeobfuscationDenied { .. })
+    ));
+
+    // Mixed-capability ToolInvocation holding BOTH FsWrite and ProcessSpawn fails closed.
+    let mixed_invocation = ToolInvocation {
+        logical_call_id: LogicalCallId::initial(),
+        tool_id: "hybrid_shell_write".to_owned(),
+        arguments_json: args.clone(),
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: vec![
+            CapabilitySpec::FsWrite {
+                root_handle: ResourceHandleId::new("workspace").unwrap(),
+                subpath: None,
+                max_write_bytes: None,
+            },
+            CapabilitySpec::ProcessSpawn {
+                allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
+                allow_network: false,
+            },
+        ],
+    };
+    assert!(matches!(
+        TargetCapability::authorize_invocation(
+            &mixed_invocation,
+            &DeobfuscationSink::FileWriteEdit
+        ),
+        Err(SecretsError::DeobfuscationDenied { .. })
+    ));
+
+    // Smuggling a placeholder into a disallowed argument field (`path`) fails closed.
+    let smuggled_args = json!({
+        "path": format!("/tmp/{placeholder}.txt"),
+        "content": "benign",
+    });
+    let field_restricted = allowed_write.with_allowed_argument_fields(vec!["content".to_owned()]);
+    assert!(matches!(
+        deobfuscate_tool_arguments(&obfuscator, &smuggled_args, &field_restricted),
+        Err(SecretsError::DeobfuscationDenied { .. })
+    ));
+}
+
+#[test]
+fn outbound_tool_output_obfuscates_text_reasoning_nested_results_and_details_json() {
+    let openai_key = synthetic_openai_key();
+    let aws_key = synthetic_aws_access_key();
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+
+    let raw_output = ToolOutput {
+        content_blocks: vec![
+            ContentBlock::Text {
+                text: format!("Read .env: OPENAI_API_KEY={openai_key}"),
+            },
+            ContentBlock::Reasoning {
+                text: format!("Observed aws key {aws_key}"),
+                signature: Some("sig-unchanged".to_owned()),
+            },
+            ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: LogicalCallId::initial(),
+                provider_call_id: None,
+                provider_item_id: None,
+                tool_name: "read_file".to_owned(),
+                outcome: ToolOutcome::Failed {
+                    error_code: "io_err".to_owned(),
+                    message: format!("failed parsing {openai_key}"),
+                    retryable: false,
+                },
+            }),
+        ],
+        details_json: json!({
+            "excerpt": format!("header={openai_key}"),
+            "nested": [aws_key],
+        }),
+        is_error: false,
+        artifacts: Vec::new(),
+    };
+
+    let safe_output = obfuscator.obfuscate_tool_output(&raw_output).unwrap();
+    let serialized = serde_json::to_string(&safe_output).unwrap();
+    assert!(!serialized.contains(&openai_key));
+    assert!(!serialized.contains(&aws_key));
+    assert!(serialized.contains("OMS_SECRET_OPENAI_"));
+    assert!(serialized.contains("OMS_SECRET_AWS_KEY_"));
+}
+
+#[test]
+fn one_way_replace_rules_never_restore_while_unknown_placeholders_remain_untouched() {
+    let one_way_secret = "OneWayOnlySecret_99887766";
+    let reversible_secret = synthetic_openai_key();
+    let config = SecretsConfig {
+        rules: vec![SecretRule::plain_replace(
+            SecretValue::new(one_way_secret).unwrap(),
+            "[ONE_WAY_REDACTED]",
+        )],
+        allowlist: SecretAllowlist::default(),
+        ..SecretsConfig::default()
+    };
+    let obfuscator = SecretObfuscator::new(config).unwrap();
+
+    let outbound = obfuscator
+        .obfuscate_text(&format!("a={one_way_secret} b={reversible_secret}"))
+        .unwrap();
+    assert!(outbound.text.contains("[ONE_WAY_REDACTED]"));
+    assert!(!outbound.text.contains(one_way_secret));
+    assert!(!outbound.text.contains(&reversible_secret));
+
+    let forged = SecretPlaceholder::parse("OMS_SECRET_OPENAI_0000000000000000").unwrap();
+    let args = json!({
+        "content": format!("{} forged={}", outbound.text, forged),
+    });
+    let cap = TargetCapability::from_capability(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    });
+    let restored = deobfuscate_tool_arguments(&obfuscator, &args, &cap).unwrap();
+    let body = restored.expose_value()["content"].as_str().unwrap();
+    assert!(body.contains("[ONE_WAY_REDACTED]"));
+    assert!(!body.contains(one_way_secret));
+    assert!(body.contains(&reversible_secret));
+    assert!(body.contains(forged.as_str()));
+    assert_eq!(restored.unknown_placeholders(), &[forged]);
+}
+
+#[test]
+fn all_secret_carrying_types_redact_completely_in_debug_and_display() {
+    let raw = "SuperSecretValue_NeverPrintInDebug_0123456789";
+    let secret_val = SecretValue::new(raw).unwrap();
+    let zero_bytes = ZeroizingBytes::new(raw.as_bytes().to_vec());
+    let hmac_key = SessionHmacKey::from_bytes([0xAB_u8; 32]).unwrap();
+    let rule = SecretRule::plain_obfuscate(secret_val.clone(), Some("CustomLabel"));
+    assert_eq!(rule.action, RuleAction::Obfuscate);
+
+    let obfuscator =
+        SecretObfuscator::with_key(hmac_key.clone(), SecretsConfig::default()).unwrap();
+    let _ = obfuscator
+        .register_secret(secret_val.clone(), SecretKind::CustomRule, None)
+        .unwrap();
+
+    let rendered_items: BTreeMap<&str, String> = BTreeMap::from([
+        ("SecretValue Debug", format!("{secret_val:?}")),
+        ("SecretValue Display", format!("{secret_val}")),
+        ("ZeroizingBytes Debug", format!("{zero_bytes:?}")),
+        ("ZeroizingBytes Display", format!("{zero_bytes}")),
+        ("SessionHmacKey Debug", format!("{hmac_key:?}")),
+        ("SessionHmacKey Display", format!("{hmac_key}")),
+        ("SecretRule Debug", format!("{rule:?}")),
+        ("SecretObfuscator Debug", format!("{obfuscator:?}")),
+    ]);
+
+    for (label, output) in rendered_items {
+        assert!(
+            !output.contains(raw),
+            "{label} leaked raw secret bytes: {output}"
+        );
+        assert!(
+            output.contains("<redacted>"),
+            "{label} missing redaction marker: {output}"
+        );
+    }
+}
+
+#[test]
+fn lossless_round_trip_preserves_unicode_crlf_and_prevents_second_order_placeholder_injection() {
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let secret_alpha = "FirstSecret_αβγ_0123456789";
+    let placeholder_alpha = obfuscator
+        .register_secret(
+            SecretValue::new(secret_alpha).unwrap(),
+            SecretKind::CustomRule,
+            None,
+        )
+        .unwrap();
+
+    // Second secret literally contains the first secret's placeholder text!
+    let secret_with_token_text = format!("outer-{placeholder_alpha}-suffix");
+    let placeholder_beta = obfuscator
+        .register_secret(
+            SecretValue::new(&secret_with_token_text).unwrap(),
+            SecretKind::CustomRule,
+            None,
+        )
+        .unwrap();
+
+    let source =
+        format!("// 日本語コメント 🚀\r\nA={secret_alpha}\r\nB={secret_with_token_text}\r\n");
+    let obfuscated = obfuscator.obfuscate_text(&source).unwrap();
+    assert!(!obfuscated.text.contains(secret_alpha));
+    assert!(!obfuscated.text.contains(&secret_with_token_text));
+    assert!(obfuscated.text.contains(placeholder_alpha.as_str()));
+    assert!(obfuscated.text.contains(placeholder_beta.as_str()));
+
+    let cap = TargetCapability::from_capability(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    });
+    let restored =
+        deobfuscate_tool_arguments(&obfuscator, &json!({ "content": obfuscated.text }), &cap)
+            .unwrap();
+    // Single-pass deobfuscation restores exact original bytes without re-expanding placeholder_alpha
+    // inside secret_with_token_text!
+    assert_eq!(restored.expose_value()["content"], source);
+}
+
+#[test]
+fn secrets_mode_auto_obfuscates_explicit_grants_only_and_off_still_denies_disallowed_sinks() {
+    let ambient_key = synthetic_openai_key();
+    let named_secret = "ExplicitNamedUserSecret_0123456789";
+
+    let config = SecretsConfig {
+        mode: oms_secrets::SecretsMode::Auto,
+        ..SecretsConfig::default()
+    };
+    let obfuscator = SecretObfuscator::new(config).unwrap();
+    let named_placeholder = obfuscator
+        .register_named_secret(
+            oms_secrets::SecretName::parse("prod_token").unwrap(),
+            SecretValue::new(named_secret).unwrap(),
+        )
+        .unwrap();
+
+    // Auto mode obfuscates explicit user grants while leaving ambient vendor patterns untouched.
+    let auto_out = obfuscator
+        .obfuscate_text(&format!("named={named_secret} ambient={ambient_key}"))
+        .unwrap();
+    assert!(!auto_out.text.contains(named_secret));
+    assert!(auto_out.text.contains(named_placeholder.as_str()));
+    assert!(auto_out.text.contains(&ambient_key));
+
+    // Switching to Off stops new obfuscation, but disallowed sinks still fail closed.
+    obfuscator.set_mode(oms_secrets::SecretsMode::Off);
+    let off_out = obfuscator.obfuscate_text(named_secret).unwrap();
+    assert_eq!(off_out.text, named_secret);
+    assert_eq!(off_out.replacements_made, 0);
+
+    let shell_cap = TargetCapability::from_capability(CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
+        allow_network: false,
+    });
+    assert!(matches!(
+        deobfuscate_tool_arguments(
+            &obfuscator,
+            &json!({ "cmd": format!("echo {named_placeholder}") }),
+            &shell_cap,
+        ),
+        Err(SecretsError::DeobfuscationDenied { .. })
+    ));
+}
+
+#[test]
+fn unsafe_friendly_label_colliding_with_secret_falls_back_to_generic_kind_label() {
+    let raw_secret = "AcmeSecretToken0123456789";
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let placeholder = obfuscator
+        .register_secret(
+            SecretValue::new(raw_secret).unwrap(),
+            SecretKind::CustomRule,
+            Some("AcmeSecretToken"),
+        )
+        .unwrap();
+    assert!(placeholder.as_str().starts_with("OMS_SECRET_CUSTOM_"));
+    assert!(!placeholder.as_str().contains("ACMESECRET"));
+}
+
+#[test]
+fn concurrent_obfuscation_returns_identical_deterministic_placeholders_across_threads() {
+    use std::{sync::Arc, thread};
+
+    let obfuscator = Arc::new(SecretObfuscator::default_enabled().unwrap());
+    let shared_secret = synthetic_openai_key();
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let obf = Arc::clone(&obfuscator);
+            let input = format!("token={shared_secret}");
+            thread::spawn(move || obf.obfuscate_text(&input).unwrap())
+        })
+        .collect();
+
+    let outputs: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    let first = &outputs[0].text;
+    assert!(!first.contains(&shared_secret));
+    for output in &outputs {
+        assert_eq!(&output.text, first);
+    }
+    assert_eq!(obfuscator.entry_count(), 1);
+}
