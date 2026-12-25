@@ -11,7 +11,7 @@ use std::{
 };
 
 use oms_contracts::{CapabilitySpec, HttpBrokerRequest, RedirectPolicy, ResourceHandleId};
-use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
+use oms_platform_fs_safe::ConfinedRoot;
 use oms_platform_user::vault::{PrivateFileKeyStore, VaultPolicy};
 use oms_sdk::{Clock, FixedClock, HttpCredentialBroker as _};
 use oms_secrets::{
@@ -682,6 +682,8 @@ fn confined_subdir_scan_ignores_unrelated_file_counts_and_marks_oversized_file_t
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
+
+        use oms_platform_fs_safe::FsSafeError;
 
         let link_path = workspace.join("symlink_target");
         symlink(&target_dir, &link_path).unwrap();
