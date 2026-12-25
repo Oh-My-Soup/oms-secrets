@@ -64,8 +64,15 @@ const NON_SECRET_SYSTEM_ENV_VARS: &[&str] = &[
     "TMP",
     "RUSTFLAGS",
     "CARGO_HOME",
+    "CARGO_TARGET_DIR",
+    "CARGO_MANIFEST_DIR",
     "RUSTUP_HOME",
     "NODE_OPTIONS",
+    "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_PREFIX",
+    "NPM_CONFIG_REGISTRY",
+    "NPM_CONFIG_USERCONFIG",
+    "NPM_CONFIG_GLOBALCONFIG",
     "PYTHONPATH",
     "GOPATH",
     "JAVA_HOME",
@@ -271,11 +278,7 @@ fn is_system_env_var(name: &str) -> bool {
     if NON_SECRET_SYSTEM_ENV_VARS.contains(&upper.as_str()) {
         return true;
     }
-    upper.starts_with("LC_")
-        || upper.starts_with("XDG_")
-        || upper.starts_with("CARGO_")
-        || upper.starts_with("RUSTUP_")
-        || upper.starts_with("NPM_CONFIG_")
+    upper.starts_with("LC_") || upper.starts_with("XDG_") || upper.starts_with("RUSTUP_")
 }
 
 /// Percent-decode a connection URL password component into UTF-8, returning `None` on malformed

@@ -8,8 +8,8 @@ use std::fmt;
 
 use oms_contracts::RelativeResourcePath;
 use oms_platform_fs_safe::{
-    ConfinedRoot, EntryKind,
-    walk::{WalkConfig, walk_confined},
+    ConfinedRoot, EntryKind, FsSafeError,
+    walk::{DEFAULT_WALK_MAX_DEPTH, WalkConfig, walk_confined},
 };
 use serde::{Deserialize, Serialize};
 
@@ -431,10 +431,7 @@ fn run_confined_scan(
         ctx.config.allowlist.clone(),
     );
 
-    let mut findings: Vec<SecretScanFinding> = Vec::new();
-    let mut files_scanned = 0_usize;
-    let mut files_skipped = 0_usize;
-    let mut truncated = false;
+    let mut state = ScanAccumulator::default();
 
     if include_env {
         let env_candidates = match ctx.env_snapshot {
@@ -452,11 +449,12 @@ fn run_confined_scan(
             )?,
         };
         for candidate in env_candidates {
-            if findings.len() >= MAX_SCAN_FINDINGS {
-                truncated = true;
+            if state.findings.len() >= MAX_SCAN_FINDINGS {
+                state.truncated = true;
+                state.findings_exhausted = true;
                 break;
             }
-            findings.push(SecretScanFinding {
+            state.findings.push(SecretScanFinding {
                 location: format!("env:{}", candidate.env_var),
                 line_number: None,
                 kind: candidate.kind,
@@ -467,95 +465,220 @@ fn run_confined_scan(
     }
 
     if let Some(root) = ctx.project_root {
-        let prefix_filter = target_path
-            .map(RelativeResourcePath::as_str)
-            .filter(|path| !path.is_empty());
+        if !state.findings_exhausted {
+            let target_filter = target_path
+                .map(RelativeResourcePath::as_str)
+                .filter(|path| !path.is_empty());
 
-        let walk_cfg = WalkConfig {
-            max_entries: MAX_SCAN_FILES,
-            include_hidden: true,
-            exclude_patterns: vec![
-                ".git".to_owned(),
-                ".git/**".to_owned(),
-                "target".to_owned(),
-                "target/**".to_owned(),
-                "node_modules".to_owned(),
-                "node_modules/**".to_owned(),
-            ],
-            respect_gitignore_names: false,
-            ..WalkConfig::default()
-        };
-
-        let walk = walk_confined(root, &walk_cfg)?;
-        if walk.truncated {
-            truncated = true;
-        }
-
-        for entry in walk.entries {
-            if entry.file_type != EntryKind::File {
-                continue;
-            }
-            if let Some(filter) = prefix_filter {
-                let exact = entry.rel_path == filter;
-                let under_dir = entry
-                    .rel_path
-                    .strip_prefix(filter)
-                    .is_some_and(|rest| rest.starts_with('/'));
-                if !exact && !under_dir {
-                    continue;
-                }
-            }
-            if ctx.config.allowlist.is_path_allowed(&entry.rel_path) {
-                files_skipped = files_skipped.saturating_add(1);
-                continue;
-            }
-            if files_scanned >= MAX_SCAN_FILES {
-                truncated = true;
-                break;
-            }
-
-            let Ok(bounded) = root.read_file_bounded(&entry.rel_path, MAX_SCAN_FILE_BYTES) else {
-                files_skipped = files_skipped.saturating_add(1);
-                continue;
-            };
-            if bounded.bytes.contains(&0) {
-                // Skip binary files.
-                files_skipped = files_skipped.saturating_add(1);
-                continue;
-            }
-            let Ok(text) = String::from_utf8(bounded.bytes) else {
-                files_skipped = files_skipped.saturating_add(1);
-                continue;
-            };
-
-            files_scanned = files_scanned.saturating_add(1);
-            let spans = scanner.scan_text(&text)?;
-            for span in spans {
-                if findings.len() >= MAX_SCAN_FINDINGS {
-                    truncated = true;
-                    break;
-                }
-                let line_number = byte_offset_to_line_number(&text, span.start);
-                findings.push(SecretScanFinding {
-                    location: entry.rel_path.clone(),
-                    line_number: Some(line_number),
-                    kind: span.kind,
-                    rule_name: span.rule_name,
-                    masked_preview: span.masked_preview,
-                });
-            }
-            if truncated {
-                break;
+            if let Some(target) = target_filter {
+                scan_confined_target(root, target, ctx, &scanner, &mut state)?;
+            } else {
+                scan_confined_root(root, ctx, &scanner, &mut state)?;
             }
         }
     }
 
     Ok(SecretScanReport {
-        files_scanned,
-        files_skipped,
-        truncated,
-        findings,
+        files_scanned: state.files_scanned,
+        files_skipped: state.files_skipped,
+        truncated: state.truncated,
+        findings: state.findings,
     })
+}
+
+#[derive(Default)]
+struct ScanAccumulator {
+    findings: Vec<SecretScanFinding>,
+    files_scanned: usize,
+    files_skipped: usize,
+    truncated: bool,
+    findings_exhausted: bool,
+}
+
+fn scan_confined_root(
+    root: &ConfinedRoot,
+    ctx: &SecretsCommandContext<'_>,
+    scanner: &CredentialScanner,
+    state: &mut ScanAccumulator,
+) -> Result<(), SecretsError> {
+    let walk_cfg = WalkConfig {
+        max_entries: MAX_SCAN_FILES,
+        include_hidden: true,
+        exclude_patterns: vec![
+            ".git".to_owned(),
+            ".git/**".to_owned(),
+            "target".to_owned(),
+            "target/**".to_owned(),
+            "node_modules".to_owned(),
+            "node_modules/**".to_owned(),
+        ],
+        respect_gitignore_names: false,
+        ..WalkConfig::default()
+    };
+
+    let walk = walk_confined(root, &walk_cfg)?;
+    if walk.truncated {
+        state.truncated = true;
+    }
+
+    for entry in walk.entries {
+        if state.findings_exhausted {
+            break;
+        }
+        if entry.file_type != EntryKind::File {
+            continue;
+        }
+        if !scan_single_confined_file(root, &entry.rel_path, ctx, scanner, state)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn scan_confined_target(
+    root: &ConfinedRoot,
+    target: &str,
+    ctx: &SecretsCommandContext<'_>,
+    scanner: &CredentialScanner,
+    state: &mut ScanAccumulator,
+) -> Result<(), SecretsError> {
+    let stat = root.stat_entry(target)?;
+    match stat.kind {
+        EntryKind::File => {
+            let _ = scan_single_confined_file(root, target, ctx, scanner, state)?;
+            Ok(())
+        }
+        EntryKind::Symlink => Err(SecretsError::FsSafe(FsSafeError::SymlinkBlocked {
+            path: target.to_owned(),
+        })),
+        EntryKind::Other => {
+            state.files_skipped = state.files_skipped.saturating_add(1);
+            Ok(())
+        }
+        EntryKind::Directory => {
+            let entry_budget = MAX_SCAN_FILES.saturating_mul(16);
+            let mut entries_visited = 0_usize;
+            let mut stack: Vec<(String, usize)> = vec![(target.to_owned(), 0_usize)];
+
+            while let Some((dir_rel, depth)) = stack.pop() {
+                if state.findings_exhausted {
+                    break;
+                }
+                let listing =
+                    root.list_dir_page_bounded(&dir_rel, MAX_SCAN_FILES.saturating_add(1))?;
+                if listing.truncated {
+                    state.truncated = true;
+                }
+
+                let mut subdirs: Vec<(String, usize)> = Vec::new();
+                for child in listing.entries {
+                    entries_visited = entries_visited.saturating_add(1);
+                    if entries_visited > entry_budget {
+                        state.truncated = true;
+                        return Ok(());
+                    }
+                    let child_rel = format!("{dir_rel}/{}", child.name);
+                    match child.kind {
+                        EntryKind::File => {
+                            if !scan_single_confined_file(root, &child_rel, ctx, scanner, state)? {
+                                return Ok(());
+                            }
+                            if state.findings_exhausted {
+                                return Ok(());
+                            }
+                        }
+                        EntryKind::Directory => {
+                            if matches!(child.name.as_str(), ".git" | "node_modules") {
+                                continue;
+                            }
+                            let next_depth = depth.saturating_add(1);
+                            if next_depth > DEFAULT_WALK_MAX_DEPTH {
+                                state.truncated = true;
+                                continue;
+                            }
+                            subdirs.push((child_rel, next_depth));
+                        }
+                        EntryKind::Symlink | EntryKind::Other => {}
+                    }
+                }
+                for subdir in subdirs.into_iter().rev() {
+                    stack.push(subdir);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Scan a single regular file at `rel_path` beneath `root`.
+///
+/// Returns `Ok(false)` when [`MAX_SCAN_FILES`] has been reached and scanning should halt.
+fn scan_single_confined_file(
+    root: &ConfinedRoot,
+    rel_path: &str,
+    ctx: &SecretsCommandContext<'_>,
+    scanner: &CredentialScanner,
+    state: &mut ScanAccumulator,
+) -> Result<bool, SecretsError> {
+    if ctx.config.allowlist.is_path_allowed(rel_path) {
+        state.files_skipped = state.files_skipped.saturating_add(1);
+        return Ok(true);
+    }
+    if state.files_scanned >= MAX_SCAN_FILES {
+        state.truncated = true;
+        return Ok(false);
+    }
+
+    let Ok(bounded) = root.read_file_bounded(rel_path, MAX_SCAN_FILE_BYTES) else {
+        state.files_skipped = state.files_skipped.saturating_add(1);
+        return Ok(true);
+    };
+    if bounded.bytes.contains(&0) {
+        // Skip binary files.
+        state.files_skipped = state.files_skipped.saturating_add(1);
+        return Ok(true);
+    }
+    let file_truncated = bounded.truncated;
+    let text = match String::from_utf8(bounded.bytes) {
+        Ok(valid) => valid,
+        Err(utf8_err) if file_truncated && utf8_err.utf8_error().error_len().is_none() => {
+            let valid_up_to = utf8_err.utf8_error().valid_up_to();
+            let mut raw = utf8_err.into_bytes();
+            raw.truncate(valid_up_to);
+            let Ok(valid) = String::from_utf8(raw) else {
+                state.files_skipped = state.files_skipped.saturating_add(1);
+                return Ok(true);
+            };
+            valid
+        }
+        Err(_) => {
+            state.files_skipped = state.files_skipped.saturating_add(1);
+            return Ok(true);
+        }
+    };
+
+    if file_truncated {
+        state.truncated = true;
+    }
+
+    state.files_scanned = state.files_scanned.saturating_add(1);
+    let spans = scanner.scan_text(&text)?;
+    for span in spans {
+        if state.findings.len() >= MAX_SCAN_FINDINGS {
+            state.truncated = true;
+            state.findings_exhausted = true;
+            break;
+        }
+        let line_number = byte_offset_to_line_number(&text, span.start);
+        state.findings.push(SecretScanFinding {
+            location: rel_path.to_owned(),
+            line_number: Some(line_number),
+            kind: span.kind,
+            rule_name: span.rule_name,
+            masked_preview: span.masked_preview,
+        });
+    }
+    Ok(true)
 }
 
 fn byte_offset_to_line_number(text: &str, offset: usize) -> usize {

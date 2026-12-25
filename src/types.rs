@@ -1,7 +1,7 @@
 //! Redacted zeroizing secret containers, typed identifiers, and safety bounds (`CS-27`, `CS-37`,
 //! `CS-54`, `CS-56`).
 
-use std::{fmt, str::FromStr};
+use std::{borrow::Borrow, fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
@@ -34,6 +34,10 @@ pub const MAX_SESSION_SECRETS: usize = 4_096;
 /// Maximum input byte length scanned in a single obfuscation or detection call (`8 MiB`).
 pub const MAX_SCAN_INPUT_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum aggregate restored byte length emitted by a single tool-argument deobfuscation call
+/// (`8 MiB`, preventing memory amplification from repeated large secrets).
+pub const MAX_DEOBFUSCATED_OUTPUT_BYTES: usize = MAX_SCAN_INPUT_BYTES;
+
 /// Maximum number of raw secret spans or replacement candidates processed in a single scan or
 /// obfuscation pass (`CS-37`). Inputs exceeding this ceiling fail closed with
 /// [`SecretsError::LimitExceeded`].
@@ -41,6 +45,9 @@ pub const MAX_SCAN_SPANS: usize = 65_536;
 
 /// Maximum JSON recursion depth permitted while walking tool outputs or tool arguments.
 pub const MAX_JSON_WALK_DEPTH: usize = 64;
+
+/// Maximum total JSON values visited during a single tool-argument scan or deobfuscation pass.
+pub const MAX_JSON_WALK_NODES: usize = 65_536;
 
 /// Maximum byte length of a sanitized placeholder `<KIND>` label segment.
 pub const MAX_PLACEHOLDER_KIND_LEN: usize = 32;
@@ -528,6 +535,12 @@ impl SecretPlaceholder {
     /// Borrow the placeholder string slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for SecretPlaceholder {
+    fn borrow(&self) -> &str {
         &self.0
     }
 }

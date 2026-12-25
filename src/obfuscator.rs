@@ -6,24 +6,30 @@
 //! placeholders byte-for-byte via [`deobfuscate_tool_arguments`].
 
 mod deobfuscate;
+mod overlap;
+mod placeholder_scan;
 mod table;
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     fmt,
-    sync::{PoisonError, RwLock},
+    sync::{PoisonError, RwLock, RwLockReadGuard},
 };
 
-use oms_contracts::{ContentBlock, SessionId, ToolOutcome, ToolOutput};
+use oms_contracts::{ContentBlock, SessionId, ToolArtifact, ToolOutcome, ToolOutput};
 use serde_json::{Map, Value};
 
 pub use self::deobfuscate::{
     DeobfuscatedArguments, DeobfuscationSink, TargetCapability, deobfuscate_tool_arguments,
 };
 use self::{
-    deobfuscate::{
-        contains_session_placeholder_in_json, contains_session_placeholder_in_str,
-        placeholder_token_regex,
+    deobfuscate::contains_session_placeholder_in_json,
+    overlap::{
+        CandidateEffect, ReplacementCandidate, blocked_by_existing_placeholder, overlaps_any,
+        resolve_candidate_overlaps,
+    },
+    placeholder_scan::{
+        collect_known_placeholder_ranges_in_str, contains_session_placeholder_in_str,
     },
     table::SessionSecretTable,
 };
@@ -117,8 +123,13 @@ impl SecretObfuscator {
         let mode = config.mode;
         let mut table = SessionSecretTable::new(hmac_key);
 
-        // Pre-register declarative plain obfuscation rules so they always receive stable tokens.
+        // Pre-register trusted declarative plain obfuscation rules so they always receive stable
+        // session tokens. Untrusted project rules are evaluated strictly in the lowest-priority
+        // scanner tier so they cannot pre-empt built-in detectors or registered secrets.
         for rule in &config.rules {
+            if rule.untrusted_source {
+                continue;
+            }
             if let (RuleMatcher::Plain(secret), RuleAction::Obfuscate) =
                 (&rule.matcher, &rule.action)
             {
@@ -128,6 +139,7 @@ impl SecretObfuscator {
                         SecretKind::CustomRule,
                         rule.friendly_name.as_deref(),
                         None,
+                        false,
                         false,
                     )?;
                 }
@@ -183,7 +195,7 @@ impl SecretObfuscator {
         friendly_name: Option<&str>,
     ) -> Result<SecretPlaceholder, SecretsError> {
         let mut guard = self.table.write().unwrap_or_else(PoisonError::into_inner);
-        guard.register_reversible(value, kind, friendly_name, None, true)
+        guard.register_reversible(value, kind, friendly_name, None, true, false)
     }
 
     /// Register a user-named `@s:<name>` secret into this session and return its placeholder.
@@ -194,7 +206,14 @@ impl SecretObfuscator {
     ) -> Result<SecretPlaceholder, SecretsError> {
         let label = format!("NAMED_{}", name.as_str());
         let mut guard = self.table.write().unwrap_or_else(PoisonError::into_inner);
-        guard.register_reversible(value, SecretKind::Named, Some(&label), Some(name), true)
+        guard.register_reversible(
+            value,
+            SecretKind::Named,
+            Some(&label),
+            Some(name),
+            true,
+            false,
+        )
     }
 
     /// Return the active placeholder for a registered `@s:<name>` secret, if present.
@@ -226,8 +245,14 @@ impl SecretObfuscator {
         let count = candidates.len();
         let mut guard = self.table.write().unwrap_or_else(PoisonError::into_inner);
         for candidate in candidates {
-            let _ =
-                guard.register_reversible(candidate.value, candidate.kind, None, None, false)?;
+            let _ = guard.register_reversible(
+                candidate.value,
+                candidate.kind,
+                None,
+                None,
+                false,
+                false,
+            )?;
         }
         Ok(count)
     }
@@ -242,8 +267,14 @@ impl SecretObfuscator {
         let count = candidates.len();
         let mut guard = self.table.write().unwrap_or_else(PoisonError::into_inner);
         for candidate in candidates {
-            let _ =
-                guard.register_reversible(candidate.value, candidate.kind, None, None, false)?;
+            let _ = guard.register_reversible(
+                candidate.value,
+                candidate.kind,
+                None,
+                None,
+                false,
+                false,
+            )?;
         }
         Ok(count)
     }
@@ -265,11 +296,11 @@ impl SecretObfuscator {
             });
         }
 
-        let existing_placeholder_ranges = self.collect_known_placeholder_ranges(text)?;
+        let existing_placeholder_ranges = collect_known_placeholder_ranges_in_str(self, text);
 
         let mut actions: Vec<ReplacementCandidate> = Vec::new();
 
-        // 1. One-way replace rules (priority 0, irreversible).
+        // 1. Trusted one-way replace rules (priority 0, irreversible).
         if mode.scanner_enabled() {
             collect_one_way_rule_matches(
                 text,
@@ -301,17 +332,24 @@ impl SecretObfuscator {
                     let start = offset.saturating_add(rel);
                     let end = start.saturating_add(needle.len());
                     if !blocked_by_existing_placeholder(start, end, &existing_placeholder_ranges) {
-                        push_replacement_candidate(
-                            &mut actions,
-                            ReplacementCandidate {
-                                start,
-                                end,
-                                priority: 1,
-                                effect: CandidateEffect::ExistingPlaceholder(
-                                    entry.placeholder.clone(),
-                                ),
+                        let candidate = ReplacementCandidate {
+                            start,
+                            end,
+                            priority: 1,
+                            untrusted: entry.untrusted_source,
+                            effect: CandidateEffect::ExistingPlaceholder {
+                                placeholder: entry.placeholder.clone(),
+                                kind: entry.kind,
                             },
-                        )?;
+                        };
+                        if entry.untrusted_source {
+                            if actions.len() >= MAX_SCAN_SPANS {
+                                break;
+                            }
+                            actions.push(candidate);
+                        } else {
+                            push_replacement_candidate(&mut actions, candidate)?;
+                        }
                     }
                     offset = end;
                 }
@@ -339,18 +377,24 @@ impl SecretObfuscator {
                 if overlaps_any(span.start, span.end, &existing_placeholder_ranges) {
                     continue;
                 }
-                push_replacement_candidate(
-                    &mut actions,
-                    ReplacementCandidate {
-                        start: span.start,
-                        end: span.end,
-                        priority: span.priority.saturating_add(2),
-                        effect: CandidateEffect::MintReversible {
-                            kind: span.kind,
-                            friendly_name: span.friendly_name,
-                        },
+                let candidate = ReplacementCandidate {
+                    start: span.start,
+                    end: span.end,
+                    priority: span.priority.saturating_add(2),
+                    untrusted: span.untrusted,
+                    effect: CandidateEffect::MintReversible {
+                        kind: span.kind,
+                        friendly_name: span.friendly_name,
+                        untrusted_source: span.untrusted,
                     },
-                )?;
+                };
+                if span.untrusted {
+                    if actions.len() < MAX_SCAN_SPANS {
+                        actions.push(candidate);
+                    }
+                } else {
+                    push_replacement_candidate(&mut actions, candidate)?;
+                }
             }
         }
 
@@ -362,7 +406,7 @@ impl SecretObfuscator {
             });
         }
 
-        let resolved = resolve_candidate_overlaps(actions);
+        let resolved = resolve_candidate_overlaps(actions, &existing_placeholder_ranges);
         let mut out = String::with_capacity(text.len());
         let mut placeholders_used: Vec<SecretPlaceholder> = Vec::new();
         let mut seen_placeholders: HashSet<SecretPlaceholder> = HashSet::new();
@@ -378,7 +422,7 @@ impl SecretObfuscator {
                     out.push_str(&replacement);
                     replacements_made = replacements_made.saturating_add(1);
                 }
-                CandidateEffect::ExistingPlaceholder(placeholder) => {
+                CandidateEffect::ExistingPlaceholder { placeholder, .. } => {
                     out.push_str(placeholder.as_str());
                     if seen_placeholders.insert(placeholder.clone()) {
                         placeholders_used.push(placeholder);
@@ -388,6 +432,7 @@ impl SecretObfuscator {
                 CandidateEffect::MintReversible {
                     kind,
                     friendly_name,
+                    untrusted_source,
                 } => {
                     let Some(raw_slice) = text.get(candidate.start..candidate.end) else {
                         cursor = candidate.end;
@@ -396,12 +441,18 @@ impl SecretObfuscator {
                     let secret_val = SecretValue::new(raw_slice)?;
                     let placeholder = {
                         let mut guard = self.table.write().unwrap_or_else(PoisonError::into_inner);
+                        if untrusted_source && !guard.can_register_untrusted() {
+                            out.push_str(raw_slice);
+                            cursor = candidate.end;
+                            continue;
+                        }
                         guard.register_reversible(
                             secret_val,
                             kind,
                             friendly_name.as_deref(),
                             None,
                             false,
+                            untrusted_source,
                         )?
                     };
                     out.push_str(placeholder.as_str());
@@ -443,19 +494,30 @@ impl SecretObfuscator {
         self.obfuscate_json_depth(value, 0)
     }
 
-    /// Obfuscate an outbound [`ToolOutput`] (content text blocks, reasoning text, nested tool
-    /// outcomes, and `details_json`) so tool results never leak raw secrets to the model.
+    /// Obfuscate an outbound [`ToolOutput`] (content blocks, artifact names/labels, redaction
+    /// reasons, nested tool outcomes, and `details_json`) so tool results never leak raw secrets
+    /// to the model.
     pub fn obfuscate_tool_output(&self, output: &ToolOutput) -> Result<ToolOutput, SecretsError> {
         let mut content_blocks = Vec::with_capacity(output.content_blocks.len());
         for block in &output.content_blocks {
             content_blocks.push(self.obfuscate_content_block(block)?);
         }
         let details_json = self.obfuscate_json(&output.details_json)?;
+        let mut artifacts = Vec::with_capacity(output.artifacts.len());
+        for artifact in &output.artifacts {
+            artifacts.push(ToolArtifact {
+                name: self.obfuscate_text(&artifact.name)?.text,
+                media_type: artifact.media_type.clone(),
+                blob_ref: artifact.blob_ref.clone(),
+                digest: artifact.digest.clone(),
+                byte_size: artifact.byte_size,
+            });
+        }
         Ok(ToolOutput {
             content_blocks,
             details_json,
             is_error: output.is_error,
-            artifacts: output.artifacts.clone(),
+            artifacts,
         })
     }
 
@@ -473,53 +535,16 @@ impl SecretObfuscator {
     /// Returns `true` if `text` contains at least one placeholder owned by this session.
     #[must_use]
     pub fn contains_known_placeholder(&self, text: &str) -> bool {
-        let Ok(regex) = placeholder_token_regex() else {
-            return false;
-        };
-        contains_session_placeholder_in_str(self, text, regex)
+        contains_session_placeholder_in_str(self, text)
     }
 
     /// Returns `true` if `value` contains at least one placeholder owned by this session.
     pub fn contains_known_placeholder_json(&self, value: &Value) -> Result<bool, SecretsError> {
-        let regex = placeholder_token_regex()?;
-        contains_session_placeholder_in_json(self, value, regex, 0)
+        contains_session_placeholder_in_json(self, value, 0)
     }
 
-    pub(super) fn resolve_placeholder_bytes(
-        &self,
-        placeholder: &SecretPlaceholder,
-    ) -> Option<SecretValue> {
-        self.table
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .lookup_by_placeholder(placeholder)
-            .cloned()
-    }
-
-    pub(super) fn has_placeholder(&self, placeholder: &SecretPlaceholder) -> bool {
-        self.table
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_placeholder(placeholder)
-    }
-
-    fn collect_known_placeholder_ranges(
-        &self,
-        text: &str,
-    ) -> Result<Vec<(usize, usize)>, SecretsError> {
-        if !text.contains("OMS_SECRET_") {
-            return Ok(Vec::new());
-        }
-        let placeholder_regex = placeholder_token_regex()?;
-        let guard = self.table.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(placeholder_regex
-            .find_iter(text)
-            .filter(|matched| {
-                SecretPlaceholder::parse(matched.as_str())
-                    .is_ok_and(|token| guard.contains_placeholder(&token))
-            })
-            .map(|matched| (matched.start(), matched.end()))
-            .collect())
+    fn read_table(&self) -> RwLockReadGuard<'_, SessionSecretTable> {
+        self.table.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn obfuscate_explicit_grants_only(&self, text: &str) -> Result<ObfuscatedText, SecretsError> {
@@ -536,7 +561,7 @@ impl SecretObfuscator {
                 placeholders_used: Vec::new(),
             });
         }
-        let existing_placeholder_ranges = self.collect_known_placeholder_ranges(text)?;
+        let existing_placeholder_ranges = collect_known_placeholder_ranges_in_str(self, text);
 
         let mut actions = Vec::new();
         {
@@ -560,9 +585,11 @@ impl SecretObfuscator {
                                 start,
                                 end,
                                 priority: 1,
-                                effect: CandidateEffect::ExistingPlaceholder(
-                                    entry.placeholder.clone(),
-                                ),
+                                untrusted: false,
+                                effect: CandidateEffect::ExistingPlaceholder {
+                                    placeholder: entry.placeholder.clone(),
+                                    kind: entry.kind,
+                                },
                             },
                         )?;
                     }
@@ -578,7 +605,7 @@ impl SecretObfuscator {
             });
         }
 
-        let resolved = resolve_candidate_overlaps(actions);
+        let resolved = resolve_candidate_overlaps(actions, &existing_placeholder_ranges);
         let mut out = String::with_capacity(text.len());
         let mut placeholders_used = Vec::new();
         let mut seen_placeholders: HashSet<SecretPlaceholder> = HashSet::new();
@@ -589,12 +616,45 @@ impl SecretObfuscator {
             if let Some(prefix) = text.get(cursor..candidate.start) {
                 out.push_str(prefix);
             }
-            if let CandidateEffect::ExistingPlaceholder(placeholder) = candidate.effect {
-                out.push_str(placeholder.as_str());
-                if seen_placeholders.insert(placeholder.clone()) {
-                    placeholders_used.push(placeholder);
+            match candidate.effect {
+                CandidateEffect::OneWayReplace(replacement) => {
+                    out.push_str(&replacement);
+                    replacements_made = replacements_made.saturating_add(1);
                 }
-                replacements_made = replacements_made.saturating_add(1);
+                CandidateEffect::ExistingPlaceholder { placeholder, .. } => {
+                    out.push_str(placeholder.as_str());
+                    if seen_placeholders.insert(placeholder.clone()) {
+                        placeholders_used.push(placeholder);
+                    }
+                    replacements_made = replacements_made.saturating_add(1);
+                }
+                CandidateEffect::MintReversible {
+                    kind,
+                    friendly_name,
+                    ..
+                } => {
+                    let Some(raw_slice) = text.get(candidate.start..candidate.end) else {
+                        cursor = candidate.end;
+                        continue;
+                    };
+                    let secret_val = SecretValue::new(raw_slice)?;
+                    let placeholder = {
+                        let mut guard = self.table.write().unwrap_or_else(PoisonError::into_inner);
+                        guard.register_reversible(
+                            secret_val,
+                            kind,
+                            friendly_name.as_deref(),
+                            None,
+                            true,
+                            false,
+                        )?
+                    };
+                    out.push_str(placeholder.as_str());
+                    if seen_placeholders.insert(placeholder.clone()) {
+                        placeholders_used.push(placeholder);
+                    }
+                    replacements_made = replacements_made.saturating_add(1);
+                }
             }
             cursor = candidate.end;
         }
@@ -693,27 +753,28 @@ impl SecretObfuscator {
                 };
                 Ok(ContentBlock::ToolResult(cloned))
             }
-            ContentBlock::ImageRef { .. }
-            | ContentBlock::ArtifactRef { .. }
-            | ContentBlock::Redacted { .. } => Ok(block.clone()),
+            ContentBlock::ArtifactRef {
+                blob_ref,
+                media_type,
+                label,
+            } => {
+                let obfuscated_label = match label {
+                    Some(text) => Some(self.obfuscate_text(text)?.text),
+                    None => None,
+                };
+                Ok(ContentBlock::ArtifactRef {
+                    blob_ref: blob_ref.clone(),
+                    media_type: media_type.clone(),
+                    label: obfuscated_label,
+                })
+            }
+            ContentBlock::Redacted { reason, digest } => Ok(ContentBlock::Redacted {
+                reason: self.obfuscate_text(reason)?.text,
+                digest: digest.clone(),
+            }),
+            ContentBlock::ImageRef { .. } => Ok(block.clone()),
         }
     }
-}
-
-enum CandidateEffect {
-    OneWayReplace(String),
-    ExistingPlaceholder(SecretPlaceholder),
-    MintReversible {
-        kind: SecretKind,
-        friendly_name: Option<String>,
-    },
-}
-
-struct ReplacementCandidate {
-    start: usize,
-    end: usize,
-    priority: u8,
-    effect: CandidateEffect,
 }
 
 fn push_replacement_candidate(
@@ -737,6 +798,9 @@ fn collect_one_way_rule_matches(
     out: &mut Vec<ReplacementCandidate>,
 ) -> Result<(), SecretsError> {
     for rule in &config.rules {
+        if rule.untrusted_source {
+            continue;
+        }
         let RuleAction::Replace { replacement } = &rule.action else {
             continue;
         };
@@ -760,6 +824,7 @@ fn collect_one_way_rule_matches(
                                 start,
                                 end,
                                 priority: 0,
+                                untrusted: false,
                                 effect: CandidateEffect::OneWayReplace(replacement.clone()),
                             },
                         )?;
@@ -782,6 +847,7 @@ fn collect_one_way_rule_matches(
                             start: matched.start(),
                             end: matched.end(),
                             priority: 0,
+                            untrusted: false,
                             effect: CandidateEffect::OneWayReplace(replacement.clone()),
                         },
                     )?;
@@ -790,78 +856,4 @@ fn collect_one_way_rule_matches(
         }
     }
     Ok(())
-}
-
-/// Returns `true` if `[start, end)` overlaps any interval in the sorted, disjoint slice `ranges`
-/// in `O(log M)` time.
-fn overlaps_any(start: usize, end: usize, ranges: &[(usize, usize)]) -> bool {
-    let idx = ranges.partition_point(|&(_, range_end)| range_end <= start);
-    ranges
-        .get(idx)
-        .is_some_and(|&(range_start, _)| range_start < end)
-}
-
-/// Returns `true` if `(start, end)` would corrupt an already-emitted placeholder (either by
-/// lying inside/equal to it or partially straddling a boundary), while still permitting a longer
-/// registered secret that strictly encloses placeholder-shaped text, in `O(log M)` time over the
-/// sorted disjoint `ranges` slice.
-fn blocked_by_existing_placeholder(start: usize, end: usize, ranges: &[(usize, usize)]) -> bool {
-    let first = ranges.partition_point(|&(_, range_end)| range_end <= start);
-    let past_last = ranges.partition_point(|&(range_start, _)| range_start < end);
-    if first >= past_last {
-        return false;
-    }
-    let check_not_strictly_enclosed = |&(range_start, range_end): &(usize, usize)| {
-        let strictly_encloses =
-            start <= range_start && end >= range_end && (start < range_start || end > range_end);
-        !strictly_encloses
-    };
-    if ranges.get(first).is_some_and(check_not_strictly_enclosed) {
-        return true;
-    }
-    let last = past_last.saturating_sub(1);
-    last > first && ranges.get(last).is_some_and(check_not_strictly_enclosed)
-}
-
-/// Deterministically resolve overlapping replacement candidates in `O(N log N)` time (`CS-37`).
-fn resolve_candidate_overlaps(
-    mut candidates: Vec<ReplacementCandidate>,
-) -> Vec<ReplacementCandidate> {
-    if candidates.len() <= 1 {
-        return candidates;
-    }
-    candidates.sort_by(|left, right| {
-        left.priority
-            .cmp(&right.priority)
-            .then_with(|| {
-                right
-                    .end
-                    .saturating_sub(right.start)
-                    .cmp(&left.end.saturating_sub(left.start))
-            })
-            .then_with(|| left.start.cmp(&right.start))
-    });
-
-    let mut accepted: BTreeMap<usize, ReplacementCandidate> = BTreeMap::new();
-    for candidate in candidates {
-        if candidate.start >= candidate.end {
-            continue;
-        }
-        let overlaps_prev = accepted
-            .range(..=candidate.start)
-            .next_back()
-            .is_some_and(|(_, existing)| existing.end > candidate.start);
-        if overlaps_prev {
-            continue;
-        }
-        let overlaps_next = accepted
-            .range(candidate.start..)
-            .next()
-            .is_some_and(|(&next_start, _)| next_start < candidate.end);
-        if overlaps_next {
-            continue;
-        }
-        accepted.insert(candidate.start, candidate);
-    }
-    accepted.into_values().collect()
 }

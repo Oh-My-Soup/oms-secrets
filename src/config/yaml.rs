@@ -224,7 +224,9 @@ fn parse_sequence(
             continue;
         }
 
-        if let Some((key_raw, val_raw)) = split_key_value(rest) {
+        if rest.starts_with('{') || rest.starts_with('[') {
+            items.push(parse_inline_value(rest, line_no, next_depth)?);
+        } else if let Some((key_raw, val_raw)) = split_key_value(rest) {
             let mut map = Map::new();
             let key = parse_key(key_raw, line_no)?;
             let first_val = parse_mapping_entry_value(
@@ -536,11 +538,33 @@ fn split_flow_items(inner: &str, line_no: usize) -> Result<Vec<&str>, SecretsErr
 }
 
 fn parse_quoted_string(raw: &str, line_no: usize) -> Result<String, SecretsError> {
-    if let Some(inner) = raw
-        .strip_prefix('\'')
-        .and_then(|body| body.strip_suffix('\''))
-    {
-        return Ok(inner.replace("''", "'"));
+    if raw.starts_with('\'') {
+        let Some(inner) = raw
+            .strip_prefix('\'')
+            .and_then(|body| body.strip_suffix('\''))
+        else {
+            return Err(SecretsError::InvalidConfig {
+                reason: format!("unterminated quoted YAML string at line {line_no}"),
+            });
+        };
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.next() == Some('\'') {
+                    out.push('\'');
+                } else {
+                    return Err(SecretsError::InvalidConfig {
+                        reason: format!(
+                            "unescaped interior single quote in YAML string at line {line_no}"
+                        ),
+                    });
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
     }
     let Some(inner) = raw
         .strip_prefix('"')
@@ -553,6 +577,11 @@ fn parse_quoted_string(raw: &str, line_no: usize) -> Result<String, SecretsError
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
+        if ch == '"' {
+            return Err(SecretsError::InvalidConfig {
+                reason: format!("unescaped interior double quote in YAML string at line {line_no}"),
+            });
+        }
         if ch != '\\' {
             out.push(ch);
             continue;

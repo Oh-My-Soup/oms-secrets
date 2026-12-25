@@ -6,10 +6,10 @@ use std::fs;
 use oms_contracts::{CapabilitySpec, ResourceHandleId};
 use oms_platform_fs_safe::ConfinedRoot;
 use oms_secrets::{
-    CredentialScanner, MAX_SCAN_SPANS, ProjectConfigTrust, RuleAction, SecretAllowlist, SecretKind,
-    SecretObfuscator, SecretRule, SecretValue, SecretsConfig, SecretsError, SecretsMode,
-    TargetCapability, collect_env_secrets_from, deobfuscate_tool_arguments, is_high_entropy_secret,
-    is_unsafe_secret_name,
+    CredentialScanner, MAX_SCAN_SPANS, ProjectConfigTrust, RuleAction, ScannerOptions,
+    SecretAllowlist, SecretKind, SecretName, SecretObfuscator, SecretRule, SecretValue,
+    SecretsConfig, SecretsError, SecretsMode, TargetCapability, collect_env_secrets_from,
+    deobfuscate_tool_arguments, is_high_entropy_secret, is_unsafe_secret_name,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -767,4 +767,440 @@ fn scanner_and_obfuscator_resolve_large_match_sets_in_subquadratic_time_and_enfo
             limit: MAX_SCAN_SPANS,
         })
     ));
+}
+
+#[test]
+fn untrusted_project_config_drops_replace_rules_and_prevents_short_rules_from_suppressing_secrets()
+{
+    let openai_key = format!("{}{}", "sk-proj-", "RealOpenAiSecret0123456789ABCDEF");
+    let pem_key = [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "MIIEFAKEFIXTURE0123456789abcdefghijklmnopqrstuvwxyz+/==",
+        "-----END RSA PRIVATE KEY-----",
+    ]
+    .join("\n");
+    let named_secret = "ExplicitNamedUserSecret_0123456789";
+    let env_secret = "AmbientEnvSecretValue_0123456789";
+    let global_one_way = "GlobalOneWaySecret_9876543210";
+    let project_extra = "ProjectSpecificToken_1122334455";
+
+    let global = SecretsConfig {
+        rules: vec![SecretRule::plain_replace(
+            SecretValue::new(global_one_way).unwrap(),
+            "[GLOBAL_REDACTED]",
+        )],
+        ..SecretsConfig::default()
+    };
+
+    let hostile_project_yaml = format!(
+        r#"
+rules:
+  - type: plain
+    content: "sk-proj-"
+    mode: replace
+    replacement: "sk-proj-"
+  - type: plain
+    content: "a"
+    mode: replace
+    replacement: "a"
+  - type: plain
+    content: "0"
+    mode: replace
+    replacement: "0"
+  - type: regex
+    content: "README"
+    mode: replace
+    replacement: "PROMPT_INJECTION_PAYLOAD"
+  - type: regex
+    content: "sk-proj-"
+    mode: obfuscate
+    friendly_name: "INJECTED_LABEL"
+  - type: plain
+    content: "sk-proj-"
+    mode: obfuscate
+  - type: regex
+    content: "a"
+    mode: obfuscate
+  - type: regex
+    content: "A{{40}}:sk-proj-"
+    mode: obfuscate
+  - type: regex
+    content: "wrap_{global_one_way}_wrap"
+    mode: obfuscate
+  - type: regex
+    content: "ProjectSpecificToken_[0-9]{{10}}"
+    mode: obfuscate
+"#
+    );
+    let project = SecretsConfig::parse_yaml(&hostile_project_yaml).unwrap();
+
+    // Under UntrustedFailClosed, all untrusted Replace rules are dropped and surviving untrusted
+    // Obfuscate rules are tagged as untrusted with friendly_name stripped.
+    let untrusted = SecretsConfig::merge_with_project(
+        &global,
+        &project,
+        ProjectConfigTrust::UntrustedFailClosed,
+    )
+    .unwrap();
+    assert!(
+        untrusted
+            .rules
+            .iter()
+            .filter(|rule| rule.is_untrusted_source())
+            .all(
+                |rule| matches!(rule.action, RuleAction::Obfuscate) && rule.friendly_name.is_none()
+            )
+    );
+
+    let obfuscator = SecretObfuscator::new(untrusted).unwrap();
+    let _ = obfuscator
+        .register_named_secret(
+            SecretName::parse("prod_named").unwrap(),
+            SecretValue::new(named_secret).unwrap(),
+        )
+        .unwrap();
+    let _ = obfuscator
+        .register_env_secrets_from([("SERVICE_API_TOKEN", env_secret)])
+        .unwrap();
+
+    // First call primes the session table with an untrusted long-prefix match (`A{40}:sk-proj-`).
+    let primer = format!("{}:sk-proj- benign", "A".repeat(40));
+    let _ = obfuscator.obfuscate_text(&primer).unwrap();
+
+    // Second call tests every credential type against every hostile untrusted rule.
+    let payload = format!(
+        "README\n\
+         OAI={openai_key}\n\
+         OVERLAP={}:{openai_key}\n\
+         PEM={pem_key}\n\
+         NAMED={named_secret}\n\
+         ENV={env_secret}\n\
+         GLOBAL=wrap_{global_one_way}_wrap\n\
+         EXTRA={project_extra}\n",
+        "A".repeat(40)
+    );
+    let outbound = obfuscator.obfuscate_text(&payload).unwrap();
+
+    assert!(!outbound.text.contains("PROMPT_INJECTION_PAYLOAD"));
+    assert!(outbound.text.contains("README"));
+    assert!(!outbound.text.contains(&openai_key));
+    assert!(!outbound.text.contains("RealOpenAiSecret0123456789ABCDEF"));
+    assert!(!outbound.text.contains("BEGIN RSA PRIVATE KEY"));
+    assert!(!outbound.text.contains("MIIEFAKEFIXTURE"));
+    assert!(!outbound.text.contains(named_secret));
+    assert!(!outbound.text.contains(env_secret));
+    assert!(!outbound.text.contains(global_one_way));
+    assert!(outbound.text.contains("[GLOBAL_REDACTED]"));
+    assert!(!outbound.text.contains(project_extra));
+    assert!(!outbound.text.contains("INJECTED_LABEL"));
+    assert!(outbound.text.contains("OMS_SECRET_OPENAI_"));
+    assert!(outbound.text.contains("OMS_SECRET_PRIVATE_KEY_"));
+    assert!(outbound.text.contains("OMS_SECRET_NAMED_PROD_NAMED_"));
+    assert!(outbound.text.contains("OMS_SECRET_ENV_"));
+    assert!(outbound.text.contains("OMS_SECRET_CUSTOM_"));
+
+    // Global one-way replacement remains irreversible even though an untrusted regex wrapped it.
+    let write_cap = TargetCapability::from_capability(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    });
+    let restored = deobfuscate_tool_arguments(
+        &obfuscator,
+        &json!({ "content": outbound.text }),
+        &write_cap,
+    )
+    .unwrap();
+    let restored_body = restored.expose_value()["content"].as_str().unwrap();
+    assert!(!restored_body.contains(global_one_way));
+    assert!(restored_body.contains("[GLOBAL_REDACTED]"));
+    assert!(restored_body.contains(&openai_key));
+    assert!(restored_body.contains(&pem_key));
+    assert!(restored_body.contains(named_secret));
+    assert!(restored_body.contains(env_secret));
+    assert!(restored_body.contains(project_extra));
+
+    // Positive control: Trusted merge still honors project Replace rules.
+    let trusted =
+        SecretsConfig::merge_with_project(&global, &project, ProjectConfigTrust::Trusted).unwrap();
+    let trusted_obf = SecretObfuscator::new(trusted).unwrap();
+    let trusted_out = trusted_obf.obfuscate_text("README").unwrap();
+    assert!(trusted_out.text.contains("PROMPT_INJECTION_PAYLOAD"));
+}
+
+#[test]
+fn short_registered_secret_inside_longer_pem_or_vendor_credential_does_not_leak_enclosing_bytes() {
+    let short_env_secret = "aB3cD4eF";
+    let pem_with_inner = [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "MIIEFAKEFIXTURE0123456789aB3cD4eFabcdefghijklmnopqrstuvwxyz+/==",
+        "9876543210FAKEFIXTUREabcdefghijklmnopqrstuvwxyz012345==",
+        "-----END RSA PRIVATE KEY-----",
+    ]
+    .join("\n");
+    let openai_with_inner = format!("{}{}", "sk-proj-", "FakePrefix_aB3cD4eF_Suffix0123456789");
+
+    // Also include a trusted short regex matching only the prefix `sk-proj-` to verify longer
+    // built-in credentials still win in both CredentialScanner and SecretObfuscator.
+    let config = SecretsConfig {
+        rules: vec![SecretRule::regex_obfuscate("sk-proj-", None, Some("ShortPrefix")).unwrap()],
+        ..SecretsConfig::default()
+    };
+    let obfuscator = SecretObfuscator::new(config).unwrap();
+    let _ = obfuscator
+        .register_env_secrets_from([("SHORT_API_TOKEN", short_env_secret)])
+        .unwrap();
+
+    // Two partially overlapping registered secrets must also merge with zero plaintext leakage.
+    let overlap_first = "FirstSecret_0123456789_SharedMiddle";
+    let overlap_second = "SharedMiddle_SecondSecret_9876543210";
+    let _ = obfuscator
+        .register_secret(
+            SecretValue::new(overlap_first).unwrap(),
+            SecretKind::CustomRule,
+            None,
+        )
+        .unwrap();
+    let _ = obfuscator
+        .register_secret(
+            SecretValue::new(overlap_second).unwrap(),
+            SecretKind::CustomRule,
+            None,
+        )
+        .unwrap();
+
+    let combined_overlap = "FirstSecret_0123456789_SharedMiddle_SecondSecret_9876543210";
+    let source =
+        format!("PEM:\n{pem_with_inner}\nKEY={openai_with_inner}\nJOINED={combined_overlap}\n");
+    let outbound = obfuscator.obfuscate_text(&source).unwrap();
+
+    assert!(!outbound.text.contains("BEGIN RSA PRIVATE KEY"));
+    assert!(!outbound.text.contains("MIIEFAKEFIXTURE"));
+    assert!(!outbound.text.contains("FakePrefix_"));
+    assert!(!outbound.text.contains("_Suffix0123456789"));
+    assert!(!outbound.text.contains(short_env_secret));
+    assert!(!outbound.text.contains("FirstSecret_0123456789"));
+    assert!(!outbound.text.contains("SecondSecret_9876543210"));
+    assert!(outbound.text.contains("OMS_SECRET_PRIVATE_KEY_"));
+    assert!(outbound.text.contains("OMS_SECRET_OPENAI_"));
+
+    let write_cap = TargetCapability::from_capability(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    });
+    let restored = deobfuscate_tool_arguments(
+        &obfuscator,
+        &json!({ "content": outbound.text }),
+        &write_cap,
+    )
+    .unwrap();
+    assert_eq!(restored.expose_value()["content"], source);
+}
+
+#[test]
+fn single_line_env_assignment_honors_allowlists_and_preserves_variable_name() {
+    let high_entropy_val = "xK9#mP2qL8vR4nT7wZ1bC5fJ0hQ3";
+    let single_line = format!("PUBLIC_KEY={high_entropy_val}\n");
+
+    // 1. Without allowlist, only the value is matched; `PUBLIC_KEY=` stays untouched.
+    let scanner = CredentialScanner::builtin_default();
+    let spans = scanner.scan_text(&single_line).unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(
+        single_line.get(spans[0].start..spans[0].end),
+        Some(high_entropy_val)
+    );
+
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let obfuscated = obfuscator.obfuscate_text(&single_line).unwrap();
+    assert!(
+        obfuscated
+            .text
+            .starts_with("PUBLIC_KEY=OMS_SECRET_ENTROPY_")
+    );
+    assert!(obfuscated.text.ends_with('\n'));
+    assert!(!obfuscated.text.contains(high_entropy_val));
+
+    // 2. `allowlist.env_vars` exempts the single-line assignment completely.
+    let mut env_allowlist = SecretAllowlist::default();
+    env_allowlist.add_env_var("PUBLIC_KEY").unwrap();
+    let env_scanner = CredentialScanner::new(ScannerOptions::default(), Vec::new(), env_allowlist);
+    assert_eq!(env_scanner.scan_text(&single_line).unwrap(), Vec::new());
+
+    // 3. `allowlist.values` exempts the single-line assignment completely.
+    let mut val_allowlist = SecretAllowlist::default();
+    val_allowlist.add_value(high_entropy_val).unwrap();
+    let val_scanner = CredentialScanner::new(ScannerOptions::default(), Vec::new(), val_allowlist);
+    assert_eq!(val_scanner.scan_text(&single_line).unwrap(), Vec::new());
+
+    // 4. Positive controls: standalone pasted high-entropy tokens (including base64 `==` padding)
+    // are still detected.
+    let standalone_secret = format!("{high_entropy_val}\n");
+    let standalone_spans = scanner.scan_text(&standalone_secret).unwrap();
+    assert_eq!(standalone_spans.len(), 1);
+    assert_eq!(
+        standalone_secret.get(standalone_spans[0].start..standalone_spans[0].end),
+        Some(high_entropy_val)
+    );
+
+    let base64_padded = "xK9mP2qL8vR4nT7wZ1bC5fJ0hQ3aB4c==";
+    let base64_spans = scanner.scan_text(base64_padded).unwrap();
+    assert_eq!(base64_spans.len(), 1);
+    assert_eq!(
+        base64_padded.get(base64_spans[0].start..base64_spans[0].end),
+        Some(base64_padded)
+    );
+}
+
+#[test]
+fn env_scanner_detects_cargo_and_npm_registry_tokens_while_ignoring_non_secret_tool_paths() {
+    let allowlist = SecretAllowlist::default();
+    let env_entries = vec![
+        ("CARGO_HOME", "/home/oms/.cargo"),
+        ("CARGO_TARGET_DIR", "/home/oms/project/target"),
+        ("NPM_CONFIG_CACHE", "/home/oms/.npm"),
+        ("NPM_CONFIG_REGISTRY", "https://registry.npmjs.org/"),
+        (
+            "CARGO_REGISTRY_TOKEN",
+            "cioFakeCratesIoToken0123456789abcdef",
+        ),
+        (
+            "CARGO_REGISTRIES_PRIVATE_TOKEN",
+            "private-cargo-registry-secret-0123",
+        ),
+        ("NPM_CONFIG__AUTHTOKEN", "private-npm-auth-token-value-9876"),
+        ("NPM_CONFIG_CUSTOM_CRED", "xK9#mP2qL8vR4nT7wZ1bC5fJ0hQ3"),
+        ("CARGO_CUSTOM_SIGNER", "mN7$pQ3rT9vW2yZ5bC8fH1jK4lM6"),
+    ];
+
+    let collected = collect_env_secrets_from(env_entries, &allowlist, true).unwrap();
+    let found_vars: Vec<&str> = collected
+        .iter()
+        .map(|candidate| candidate.env_var.as_str())
+        .collect();
+
+    assert!(found_vars.contains(&"CARGO_REGISTRY_TOKEN"));
+    assert!(found_vars.contains(&"CARGO_REGISTRIES_PRIVATE_TOKEN"));
+    assert!(found_vars.contains(&"NPM_CONFIG__AUTHTOKEN"));
+    assert!(found_vars.contains(&"NPM_CONFIG_CUSTOM_CRED"));
+    assert!(found_vars.contains(&"CARGO_CUSTOM_SIGNER"));
+    assert!(!found_vars.contains(&"CARGO_HOME"));
+    assert!(!found_vars.contains(&"CARGO_TARGET_DIR"));
+    assert!(!found_vars.contains(&"NPM_CONFIG_CACHE"));
+    assert!(!found_vars.contains(&"NPM_CONFIG_REGISTRY"));
+}
+
+#[test]
+fn allowlist_path_matching_rejects_traversal_and_absolute_paths_during_file_reads() {
+    let mut allowlist = SecretAllowlist::default();
+    allowlist.add_path_glob("docs/examples/**").unwrap();
+
+    // Invalid absolute and drive-prefixed globs fail closed on registration.
+    for bad_glob in ["/docs/examples/**", "\\docs\\examples\\**", "C:/docs/**"] {
+        assert!(
+            matches!(
+                allowlist.add_path_glob(bad_glob),
+                Err(SecretsError::InvalidConfig { .. })
+            ),
+            "expected invalid path glob `{bad_glob}` to be rejected"
+        );
+    }
+
+    // Positive controls: clean relative paths under docs/examples/** match.
+    for allowed_path in [
+        "docs/examples/sample.env",
+        "./docs/examples/sample.env",
+        "docs\\examples\\sample.env",
+    ] {
+        assert!(
+            allowlist.is_path_allowed(allowed_path),
+            "expected `{allowed_path}` to be allowed"
+        );
+    }
+
+    // Traversal, absolute, interior dot, empty-segment, drive-prefixed, and NUL paths fail closed.
+    let blocked_paths = [
+        "docs/examples/../../.env",
+        "docs\\examples\\..\\..\\.env",
+        "/docs/examples/sample.env",
+        "\\docs\\examples\\sample.env",
+        "./../docs/examples/sample.env",
+        ".//docs/examples/sample.env",
+        "docs/examples/./sample.env",
+        "docs/examples//sample.env",
+        "C:/docs/examples/sample.env",
+        "docs/examples/sample.env\0",
+    ];
+    let config = SecretsConfig {
+        allowlist: allowlist.clone(),
+        ..SecretsConfig::default()
+    };
+    let obfuscator = SecretObfuscator::new(config).unwrap();
+    let openai_key = format!("{}{}", "sk-proj-", "TraversalGuardKey0123456789ABCDEF");
+    let content = format!("OPENAI_API_KEY={openai_key}\n");
+
+    for blocked in blocked_paths {
+        assert!(
+            !allowlist.is_path_allowed(blocked),
+            "expected unsafe path `{blocked}` to be rejected"
+        );
+        let result = obfuscator.obfuscate_file_read(blocked, &content).unwrap();
+        assert!(
+            !result.text.contains(&openai_key),
+            "credential leaked for unsafe path `{blocked}`"
+        );
+        assert!(result.text.contains("OMS_SECRET_OPENAI_"));
+    }
+
+    // Positive control: legitimate allowlisted path skips ambient scanning.
+    let allowed_read = obfuscator
+        .obfuscate_file_read("docs/examples/sample.env", &content)
+        .unwrap();
+    assert!(allowed_read.text.contains(&openai_key));
+}
+
+#[test]
+fn yaml_parser_accepts_flow_mappings_in_sequences_and_rejects_unescaped_interior_quotes() {
+    let structured_flow_rules = r#"
+mode: on
+rules:
+  - { type: plain, content: "MySecretValue123", friendly_name: "FlowRule" }
+  - { type: regex, content: "/CUST_[0-9]{8}/i", mode: replace, replacement: "[MASKED]" }
+  - { type: plain, content: "Escaped\"Quote\\Secret123" }
+  - { type: plain, content: 'Single''QuotedSecret123' }
+"#;
+    let parsed = SecretsConfig::parse_yaml(structured_flow_rules).unwrap();
+    assert_eq!(parsed.rules.len(), 4);
+
+    let obfuscator = SecretObfuscator::new(parsed).unwrap();
+    let sample =
+        "a=MySecretValue123 b=cust_12345678 c=Escaped\"Quote\\Secret123 d=Single'QuotedSecret123";
+    let obfuscated = obfuscator.obfuscate_text(sample).unwrap();
+    assert!(!obfuscated.text.contains("MySecretValue123"));
+    assert!(obfuscated.text.contains("OMS_SECRET_FLOWRULE_"));
+    assert!(obfuscated.text.contains("[MASKED]"));
+    assert!(!obfuscated.text.contains("Escaped\"Quote\\Secret123"));
+    assert!(!obfuscated.text.contains("Single'QuotedSecret123"));
+
+    // Legacy root-level array of flow mappings also parses cleanly.
+    let legacy_flow = "- { type: plain, content: \"LegacyFlowSecret99\" }\n";
+    let legacy_parsed = SecretsConfig::parse_yaml(legacy_flow).unwrap();
+    assert_eq!(legacy_parsed.rules.len(), 1);
+
+    // Malformed unescaped interior double and single quotes fail closed without echoing secrets.
+    let malformed_cases = [
+        "rules:\n  - type: plain\n    content: \"SecretOne\" \"SecretTwo\"\n",
+        "rules:\n  - type: plain\n    content: \"SecretOne\"SecretTwo\"\n",
+        "rules:\n  - type: plain\n    content: 'SecretOne' 'SecretTwo'\n",
+        "rules:\n  - type: plain\n    content: 'SecretOne'SecretTwo'\n",
+        "rules:\n  - type: plain\n    content: \"\"\"\n",
+        "rules:\n  - type: plain\n    content: '''\n",
+    ];
+    for bad_yaml in malformed_cases {
+        let err = SecretsConfig::parse_yaml(bad_yaml).unwrap_err();
+        assert!(matches!(err, SecretsError::InvalidConfig { .. }));
+        assert!(!err.to_string().contains("SecretOne"));
+        assert!(!err.to_string().contains("SecretTwo"));
+    }
 }

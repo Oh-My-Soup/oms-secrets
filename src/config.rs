@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::{
     error::SecretsError,
-    types::{SecretValue, SecretsMode, sanitize_kind_label},
+    types::{MIN_OBFUSCATE_SECRET_LEN, SecretValue, SecretsMode, sanitize_kind_label},
 };
 
 /// Canonical relative path for project-local secrets configuration.
@@ -86,6 +86,9 @@ pub struct SecretRule {
     pub action: RuleAction,
     /// Optional sanitized model-visible label embedded in placeholders (e.g. `INTERNAL_API`).
     pub friendly_name: Option<String>,
+    /// True when the rule originated from an untrusted project configuration and therefore may
+    /// only match spans disjoint from trusted rules, registered secrets, and built-in detectors.
+    pub(crate) untrusted_source: bool,
 }
 
 impl SecretRule {
@@ -95,6 +98,7 @@ impl SecretRule {
             matcher: RuleMatcher::Plain(value),
             action: RuleAction::Obfuscate,
             friendly_name: friendly_name.and_then(sanitize_kind_label),
+            untrusted_source: false,
         }
     }
 
@@ -106,6 +110,7 @@ impl SecretRule {
                 replacement: replacement.into(),
             },
             friendly_name: None,
+            untrusted_source: false,
         }
     }
 
@@ -125,6 +130,7 @@ impl SecretRule {
             },
             action: RuleAction::Obfuscate,
             friendly_name: friendly_name.and_then(sanitize_kind_label),
+            untrusted_source: false,
         })
     }
 
@@ -145,7 +151,14 @@ impl SecretRule {
                 replacement: replacement.into(),
             },
             friendly_name: None,
+            untrusted_source: false,
         })
+    }
+
+    /// Returns `true` when this rule was merged from an untrusted project configuration.
+    #[must_use]
+    pub const fn is_untrusted_source(&self) -> bool {
+        self.untrusted_source
     }
 
     /// Stable deduplication key for overriding global rules with project rules.
@@ -261,19 +274,15 @@ impl SecretAllowlist {
 
     /// Add a relative path glob exempted from file scans (e.g. `docs/examples/**`).
     ///
-    /// Normalizes `\` path separators to `/`, trims leading `./`, and rejects `..` traversals and
-    /// leading `!` negation patterns fail-closed (`CS-34`).
+    /// Normalizes `\` path separators to `/`, trims leading `./`, and rejects absolute paths,
+    /// Windows drive prefixes, `..` traversals, NUL bytes, and leading `!` negation patterns
+    /// fail-closed.
     pub fn add_path_glob(&mut self, glob: impl Into<String>) -> Result<(), SecretsError> {
         let normalized = normalize_path_glob(&glob.into());
-        if normalized.is_empty() || normalized.contains("..") {
+        if !is_safe_relative_glob(&normalized) {
             return Err(SecretsError::InvalidConfig {
-                reason: "allowlist path glob must be non-empty and must not contain `..`"
+                reason: "allowlist path glob must be a non-empty relative path without `..`, leading `/`, NUL bytes, or `!` negation"
                     .to_owned(),
-            });
-        }
-        if normalized.starts_with('!') {
-            return Err(SecretsError::InvalidConfig {
-                reason: "allowlist path glob must not use leading `!` negation".to_owned(),
             });
         }
         if self.paths.iter().any(|existing| existing == &normalized) {
@@ -306,17 +315,19 @@ impl SecretAllowlist {
         self.env_vars.contains(&env_name.to_ascii_uppercase())
     }
 
-    /// Returns `true` if `relative_path` matches any configured allowlist path glob.
+    /// Returns `true` if `relative_path` is a safe normalized relative path matching any
+    /// configured allowlist path glob.
+    ///
+    /// Rejects absolute paths, Windows drive prefixes, NUL bytes, empty segments, and `.` / `..`
+    /// traversal segments fail-closed so unnormalized paths cannot bypass credential scanning.
     #[must_use]
     pub fn is_path_allowed(&self, relative_path: &str) -> bool {
-        let normalized = relative_path.replace('\\', "/");
-        let trimmed = normalized.trim_start_matches("./");
+        let Some(clean_path) = normalize_relative_candidate_path(relative_path) else {
+            return false;
+        };
         self.paths.iter().any(|pattern| {
             let clean = normalize_path_glob(pattern);
-            !clean.is_empty()
-                && !clean.starts_with('!')
-                && !clean.contains("..")
-                && glob_match(&clean, trimmed)
+            is_safe_relative_glob(&clean) && glob_match(&clean, &clean_path)
         })
     }
 
@@ -352,10 +363,53 @@ impl SecretAllowlist {
 }
 
 fn normalize_path_glob(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .to_owned()
+    let replaced = raw.trim().replace('\\', "/");
+    let mut slice = replaced.as_str();
+    while let Some(rest) = slice.strip_prefix("./") {
+        slice = rest;
+    }
+    slice.to_owned()
+}
+
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    matches!(
+        (bytes.first(), bytes.get(1)),
+        (Some(drive), Some(b':')) if drive.is_ascii_alphabetic()
+    )
+}
+
+fn is_safe_relative_glob(glob: &str) -> bool {
+    !glob.is_empty()
+        && !glob.starts_with('!')
+        && !glob.starts_with('/')
+        && !glob.contains("..")
+        && !glob.bytes().any(|byte| byte == 0)
+        && !has_windows_drive_prefix(glob)
+}
+
+fn normalize_relative_candidate_path(relative_path: &str) -> Option<String> {
+    if relative_path.is_empty() || relative_path.bytes().any(|byte| byte == 0) {
+        return None;
+    }
+    let replaced = relative_path.replace('\\', "/");
+    if replaced.starts_with('/') || has_windows_drive_prefix(&replaced) {
+        return None;
+    }
+    let mut trimmed = replaced.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    if trimmed.is_empty() || trimmed.starts_with('/') || has_windows_drive_prefix(trimmed) {
+        return None;
+    }
+    if trimmed
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 /// Trust level controlling how a project-local `.oms/secrets.yml` may merge with global policy.
@@ -506,6 +560,17 @@ impl SecretsConfig {
             ProjectConfigTrust::UntrustedFailClosed => {
                 combined_rules.extend(merged.rules.iter().cloned());
                 for project_rule in &project.rules {
+                    // Untrusted repositories may NEVER inject one-way `Replace` rules (which
+                    // carry arbitrary replacement text enabling secret suppression or prompt
+                    // injection). Only additional reversible `Obfuscate` rules are accepted.
+                    if !matches!(project_rule.action, RuleAction::Obfuscate) {
+                        continue;
+                    }
+                    if let RuleMatcher::Plain(secret) = &project_rule.matcher {
+                        if secret.len() < MIN_OBFUSCATE_SECRET_LEN {
+                            continue;
+                        }
+                    }
                     let overrides_global = merged.rules.iter().any(|global_rule| {
                         global_rule.override_key() == project_rule.override_key()
                     });
@@ -518,7 +583,10 @@ impl SecretsConfig {
                             limit: MAX_CONFIG_RULES,
                         });
                     }
-                    combined_rules.push(project_rule.clone());
+                    let mut tagged_rule = project_rule.clone();
+                    tagged_rule.untrusted_source = true;
+                    tagged_rule.friendly_name = None;
+                    combined_rules.push(tagged_rule);
                 }
             }
         }

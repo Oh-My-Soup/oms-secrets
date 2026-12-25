@@ -1,18 +1,26 @@
 //! Integration tests for encrypted `UserSecretStore`, `@s:<name>` reference resolution,
 //! `ScopedHttpCredentialBroker` registration, and `oms secrets` / `/secrets` commands.
 
-use std::{collections::BTreeMap, fs, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fs,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use oms_contracts::{CapabilitySpec, HttpBrokerRequest, RedirectPolicy, ResourceHandleId};
-use oms_platform_fs_safe::ConfinedRoot;
+use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
 use oms_platform_user::vault::{PrivateFileKeyStore, VaultPolicy};
-use oms_sdk::{FixedClock, HttpCredentialBroker as _};
+use oms_sdk::{Clock, FixedClock, HttpCredentialBroker as _};
 use oms_secrets::{
-    SecretName, SecretObfuscator, SecretValue, SecretsCommand, SecretsCommandContext,
-    SecretsCommandOutput, SecretsConfig, SecretsError, TargetCapability, UnresolvedReferencePolicy,
-    UserSecretBrokerSpec, UserSecretStore, VaultKeyLocator, deobfuscate_tool_arguments,
-    execute_secrets_command, extract_unique_secret_names, parse_cli_args, parse_secret_references,
-    parse_slash_command, resolve_references_to_placeholders, revoke_brokered_user_secret,
+    MAX_SCAN_FILE_BYTES, MAX_SCAN_FILES, SecretName, SecretObfuscator, SecretValue, SecretsCommand,
+    SecretsCommandContext, SecretsCommandOutput, SecretsConfig, SecretsError, TargetCapability,
+    UnresolvedReferencePolicy, UserSecretBrokerSpec, UserSecretStore, VaultKeyLocator,
+    deobfuscate_tool_arguments, execute_secrets_command, extract_unique_secret_names,
+    parse_cli_args, parse_secret_references, parse_slash_command,
+    resolve_references_to_placeholders, revoke_brokered_user_secret,
 };
 use oms_security_runtime::{LiveEpochFence, ScopedHttpCredentialBroker};
 use rusqlite::Connection;
@@ -526,4 +534,163 @@ fn user_secret_store_rejects_ciphertext_tampering_wrong_key_and_forbidden_broker
         "BetaSecretValue_9876543210"
     );
     drop(reopened);
+}
+
+struct MutableTestClock(AtomicU64);
+
+impl Clock for MutableTestClock {
+    fn now_unix_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn self_rename_preserves_persisted_updated_timestamp_while_distinct_rename_updates_it() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(MutableTestClock(AtomicU64::new(1_700_000_000_000)));
+    let key_store = Arc::new(PrivateFileKeyStore::new(dir.path().join("vault")));
+    let store = UserSecretStore::open_with_clock(
+        dir.path().join("secrets.db"),
+        key_store,
+        VaultKeyLocator::default(),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    )
+    .unwrap();
+
+    let name = SecretName::parse("service.token").unwrap();
+    let created = store
+        .set(
+            &name,
+            &SecretValue::new("SelfRenameFixtureSecret_0123456789").unwrap(),
+            Some("Service token"),
+        )
+        .unwrap();
+    assert_eq!(created.updated_at_unix_ms, 1_700_000_000_000);
+
+    // Advance the clock and perform a no-op self-rename; returned metadata must match the
+    // persisted SQLite row timestamp rather than fabricating a newer unsaved timestamp.
+    clock.0.store(1_700_000_060_000, Ordering::SeqCst);
+    let self_renamed = store.rename(&name, &name).unwrap();
+    let persisted_after_self = store.list_meta().unwrap();
+    assert_eq!(self_renamed.updated_at_unix_ms, 1_700_000_000_000);
+    assert_eq!(
+        persisted_after_self[0].updated_at_unix_ms,
+        self_renamed.updated_at_unix_ms
+    );
+
+    // Positive control: renaming to a distinct name updates both SQLite and returned metadata.
+    let target = SecretName::parse("service.token.v2").unwrap();
+    let renamed = store.rename(&name, &target).unwrap();
+    let persisted_after_distinct = store.list_meta().unwrap();
+    assert_eq!(renamed.updated_at_unix_ms, 1_700_000_060_000);
+    assert_eq!(
+        persisted_after_distinct[0].updated_at_unix_ms,
+        renamed.updated_at_unix_ms
+    );
+
+    drop(store);
+}
+
+#[test]
+fn confined_subdir_scan_ignores_unrelated_file_counts_and_marks_oversized_file_truncation() {
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().join("workspace");
+    let filler_dir = workspace.join("a_filler");
+    let target_dir = workspace.join("z_target");
+    fs::create_dir_all(&filler_dir).unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+
+    // Populate more than MAX_SCAN_FILES unrelated files ahead of `z_target` in lexical order.
+    for index in 0..(MAX_SCAN_FILES + 32) {
+        fs::write(filler_dir.join(format!("file_{index:04}.txt")), "ok\n").unwrap();
+    }
+
+    let leaked_key = format!("{}{}", "sk-proj-", "SubdirScanLeakedKey0123456789ABCD");
+    let second_key = format!("{}{}", "AKIA", "0000SUBDIRTEST99");
+    fs::write(
+        target_dir.join("leaked.env"),
+        format!("API_KEY={leaked_key}\n"),
+    )
+    .unwrap();
+
+    let config = SecretsConfig::default();
+    let store = UserSecretStore::open_with_private_file_vault(
+        dir.path().join("secrets.db"),
+        dir.path().join("vault"),
+    )
+    .unwrap();
+    let root = ConfinedRoot::open(&workspace).unwrap();
+    let ctx = SecretsCommandContext {
+        project_root: Some(&root),
+        config: &config,
+        obfuscator: None,
+        env_snapshot: None,
+    };
+
+    // Scanning `z_target` directly must not be starved by the 2,080 files under `a_filler`.
+    let subdir_cmd = parse_cli_args(["scan", "z_target"]).unwrap();
+    let subdir_out = execute_secrets_command(&subdir_cmd, &store, &ctx, None).unwrap();
+    if let SecretsCommandOutput::Scanned { report } = subdir_out {
+        assert_eq!(report.files_scanned, 1);
+        assert!(!report.truncated);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].location, "z_target/leaked.env");
+    } else {
+        panic!("expected Scanned output");
+    }
+
+    // Scanning a single file target works without walking unrelated directories.
+    let single_cmd = parse_cli_args(["scan", "z_target/leaked.env"]).unwrap();
+    let single_out = execute_secrets_command(&single_cmd, &store, &ctx, None).unwrap();
+    if let SecretsCommandOutput::Scanned { report } = single_out {
+        assert_eq!(report.files_scanned, 1);
+        assert!(!report.truncated);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].location, "z_target/leaked.env");
+    } else {
+        panic!("expected Scanned output");
+    }
+
+    // Adding an oversized file (> MAX_SCAN_FILE_BYTES) marks `report.truncated = true` while
+    // still scanning remaining files in the target directory.
+    let mut oversized_body = format!("AWS_KEY={second_key}\n");
+    oversized_body.push_str(&"x".repeat(MAX_SCAN_FILE_BYTES + 256));
+    fs::write(target_dir.join("a_oversized.env"), oversized_body).unwrap();
+
+    let oversized_out = execute_secrets_command(&subdir_cmd, &store, &ctx, None).unwrap();
+    if let SecretsCommandOutput::Scanned { report } = oversized_out {
+        assert_eq!(report.files_scanned, 2);
+        assert!(report.truncated);
+        assert_eq!(report.findings.len(), 2);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.location == "z_target/a_oversized.env")
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.location == "z_target/leaked.env")
+        );
+    } else {
+        panic!("expected Scanned output");
+    }
+
+    // Explicit symlink target fails closed on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let link_path = workspace.join("symlink_target");
+        symlink(&target_dir, &link_path).unwrap();
+        let symlink_cmd = parse_cli_args(["scan", "symlink_target"]).unwrap();
+        assert!(matches!(
+            execute_secrets_command(&symlink_cmd, &store, &ctx, None),
+            Err(SecretsError::FsSafe(FsSafeError::SymlinkBlocked { .. }))
+        ));
+    }
+
+    drop(store);
 }

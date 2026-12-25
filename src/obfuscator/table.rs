@@ -28,6 +28,10 @@ const PLACEHOLDER_HMAC_DOMAIN: &[u8] = b"oms-secrets:placeholder:v1\0";
 /// Maximum collision-resolution probe attempts for a 64-bit truncated HMAC tag.
 const MAX_COLLISION_PROBES: u32 = 64;
 
+/// Maximum session entries that may be created solely by untrusted project rules so a hostile
+/// repository cannot exhaust [`MAX_SESSION_SECRETS`] and starve real credentials.
+const MAX_UNTRUSTED_SESSION_SECRETS: usize = 512;
+
 /// Lowercase ASCII hexadecimal digits.
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -35,8 +39,10 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 pub(super) struct SessionSecretEntry {
     pub(super) value: SecretValue,
     pub(super) placeholder: SecretPlaceholder,
+    pub(super) kind: SecretKind,
     pub(super) name: Option<SecretName>,
     pub(super) explicit_user_grant: bool,
+    pub(super) untrusted_source: bool,
 }
 
 impl Drop for SessionSecretEntry {
@@ -55,6 +61,7 @@ pub(super) struct SessionSecretTable {
     digest_index: HashMap<[u8; 32], Vec<usize>>,
     placeholder_index: HashMap<SecretPlaceholder, usize>,
     name_index: BTreeMap<SecretName, usize>,
+    untrusted_count: usize,
 }
 
 impl fmt::Debug for SessionSecretTable {
@@ -78,6 +85,7 @@ impl Drop for SessionSecretTable {
         self.digest_index.clear();
         self.placeholder_index.clear();
         self.name_index.clear();
+        self.untrusted_count = 0;
     }
 }
 
@@ -89,6 +97,7 @@ impl SessionSecretTable {
             digest_index: HashMap::new(),
             placeholder_index: HashMap::new(),
             name_index: BTreeMap::new(),
+            untrusted_count: 0,
         }
     }
 
@@ -100,6 +109,11 @@ impl SessionSecretTable {
         self.name_index.len()
     }
 
+    pub(super) fn can_register_untrusted(&self) -> bool {
+        self.untrusted_count < MAX_UNTRUSTED_SESSION_SECRETS
+            && self.entries.len() < MAX_SESSION_SECRETS
+    }
+
     /// Register or look up a reversible secret in the session table, returning its deterministic
     /// `OMS_SECRET_<KIND>_<16hex>` placeholder.
     pub(super) fn register_reversible(
@@ -109,6 +123,7 @@ impl SessionSecretTable {
         friendly_name: Option<&str>,
         name: Option<SecretName>,
         explicit_user_grant: bool,
+        untrusted_source: bool,
     ) -> Result<SecretPlaceholder, SecretsError> {
         let digest = self.compute_lookup_digest(value.expose_secret())?;
 
@@ -119,6 +134,10 @@ impl SessionSecretTable {
                     if existing.value == value {
                         if explicit_user_grant {
                             existing.explicit_user_grant = true;
+                        }
+                        if !untrusted_source && existing.untrusted_source {
+                            existing.untrusted_source = false;
+                            self.untrusted_count = self.untrusted_count.saturating_sub(1);
                         }
                         if let Some(secret_name) = name {
                             if existing.name.is_none() {
@@ -152,22 +171,24 @@ impl SessionSecretTable {
             .entry(digest)
             .or_default()
             .push(slot_index);
+        if untrusted_source {
+            self.untrusted_count = self.untrusted_count.saturating_add(1);
+        }
         self.entries.push(SessionSecretEntry {
             value,
             placeholder: placeholder.clone(),
+            kind,
             name,
             explicit_user_grant,
+            untrusted_source,
         });
 
         Ok(placeholder)
     }
 
-    /// Resolve a placeholder back to its exact [`SecretValue`], if present in this session.
-    pub(super) fn lookup_by_placeholder(
-        &self,
-        placeholder: &SecretPlaceholder,
-    ) -> Option<&SecretValue> {
-        let &slot_index = self.placeholder_index.get(placeholder)?;
+    /// Resolve a placeholder string slice back to its exact [`SecretValue`] without allocating.
+    pub(super) fn lookup_by_placeholder_str(&self, raw: &str) -> Option<&SecretValue> {
+        let &slot_index = self.placeholder_index.get(raw)?;
         self.entries.get(slot_index).map(|entry| &entry.value)
     }
 
@@ -182,9 +203,10 @@ impl SessionSecretTable {
             .map(|entry| entry.placeholder.clone())
     }
 
-    /// Check whether `placeholder` is an active token owned by this session table.
-    pub(super) fn contains_placeholder(&self, placeholder: &SecretPlaceholder) -> bool {
-        self.placeholder_index.contains_key(placeholder)
+    /// Check whether `raw` matches an active placeholder owned by this session table without
+    /// allocating.
+    pub(super) fn contains_placeholder_str(&self, raw: &str) -> bool {
+        self.placeholder_index.contains_key(raw)
     }
 
     /// Iterate all registered entries sorted descending by secret byte length so longer secrets

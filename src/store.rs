@@ -420,9 +420,9 @@ impl UserSecretStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| db_error("begin rename transaction", &error))?;
 
-        let row: Option<(String, String, String, Option<String>, i64)> = transaction
+        let row: Option<(String, String, String, Option<String>, i64, i64)> = transaction
             .query_row(
-                "SELECT row_uuid, sealed_data, salt, description, created_at_unix_ms
+                "SELECT row_uuid, sealed_data, salt, description, created_at_unix_ms, updated_at_unix_ms
                  FROM user_secrets WHERE name = ?1",
                 [old_name.as_str()],
                 |record| {
@@ -432,13 +432,15 @@ impl UserSecretStore {
                         record.get(2)?,
                         record.get(3)?,
                         record.get(4)?,
+                        record.get(5)?,
                     ))
                 },
             )
             .optional()
             .map_err(|error| db_error("select source row for rename", &error))?;
 
-        let Some((row_uuid, sealed_data, salt, description, created_at_i64)) = row else {
+        let Some((row_uuid, sealed_data, salt, description, created_at_i64, updated_at_i64)) = row
+        else {
             return Err(SecretsError::SecretNotFound {
                 name: old_name.clone(),
             });
@@ -449,7 +451,7 @@ impl UserSecretStore {
                 name: new_name.clone(),
                 description,
                 created_at_unix_ms: i64_to_u64(created_at_i64)?,
-                updated_at_unix_ms: i64_to_u64(now)?,
+                updated_at_unix_ms: i64_to_u64(updated_at_i64)?,
             });
         }
 

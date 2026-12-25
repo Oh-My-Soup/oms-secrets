@@ -1,15 +1,16 @@
 //! Integration tests for `[P1-26]` reversible HMAC-keyed `SecretObfuscator` and capability-gated
 //! `deobfuscate_tool_arguments`.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt::Write as _};
 
 use oms_contracts::{
-    BranchId, CapabilitySpec, ContentBlock, LogicalCallId, NetworkProtocol, RedirectPolicy,
-    RelativeResourcePath, ResourceHandleId, SecretHandleId, SessionId, ToolInvocation, ToolOutcome,
-    ToolOutput, ToolResultBlock, TurnId,
+    BlobRef, BranchId, CapabilitySpec, ContentBlock, ContentDigest, LogicalCallId, NetworkProtocol,
+    RedirectPolicy, RelativeResourcePath, ResourceHandleId, SecretHandleId, SessionId,
+    ToolArtifact, ToolInvocation, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_secrets::{
-    DeobfuscationSink, RuleAction, SecretAllowlist, SecretKind, SecretObfuscator,
+    DeobfuscationSink, MAX_DEOBFUSCATED_OUTPUT_BYTES, MAX_SCAN_INPUT_BYTES, MAX_SCAN_SPANS,
+    MAX_SECRET_VALUE_BYTES, RuleAction, SecretAllowlist, SecretKind, SecretObfuscator,
     SecretPlaceholder, SecretRule, SecretValue, SecretsConfig, SecretsError, SessionHmacKey,
     TargetCapability, ZeroizingBytes, deobfuscate_tool_arguments,
 };
@@ -861,4 +862,298 @@ fn secret_use_origin_validation_enforces_canonical_http_origins_and_default_port
             Err(SecretsError::DeobfuscationDenied { .. })
         ));
     }
+}
+
+#[test]
+fn placeholder_detection_and_round_trip_handle_prefixed_and_all_digit_adjacent_tokens() {
+    let openai_key = synthetic_openai_key();
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let placeholder = obfuscator
+        .register_secret(
+            SecretValue::new(&openai_key).unwrap(),
+            SecretKind::OpenAiKey,
+            None,
+        )
+        .unwrap();
+
+    let prefixed_variants = [
+        format!("OMS_SECRET_X_{placeholder}"),
+        format!("OMS_SECRET_{placeholder}"),
+        format!("OMS_SECRET_A_OMS_SECRET_B_{placeholder}"),
+    ];
+    let restricted_cap = TargetCapability::from_capability(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    })
+    .with_allowed_argument_fields(vec!["content".to_owned()]);
+
+    for variant in &prefixed_variants {
+        assert!(
+            obfuscator.contains_known_placeholder(variant),
+            "expected prefixed token `{variant}` to detect inner active placeholder"
+        );
+        assert!(
+            obfuscator
+                .contains_known_placeholder_json(&json!({ "path": variant }))
+                .unwrap()
+        );
+        assert!(matches!(
+            deobfuscate_tool_arguments(
+                &obfuscator,
+                &json!({ "path": variant, "content": "benign" }),
+                &restricted_cap,
+            ),
+            Err(SecretsError::DeobfuscationDenied { .. })
+        ));
+    }
+
+    // Source text placing `OMS_SECRET_X_` immediately before a secret round-trips losslessly
+    // and stays idempotent on repeated obfuscation.
+    let prefixed_source = format!("note: OMS_SECRET_X_{openai_key}\n");
+    let outbound = obfuscator.obfuscate_text(&prefixed_source).unwrap();
+    assert_eq!(outbound.text, format!("note: OMS_SECRET_X_{placeholder}\n"));
+    let second_pass = obfuscator.obfuscate_text(&outbound.text).unwrap();
+    assert_eq!(second_pass.text, outbound.text);
+    assert_eq!(second_pass.replacements_made, 0);
+
+    let restored = deobfuscate_tool_arguments(
+        &obfuscator,
+        &json!({ "path": "config.txt", "content": outbound.text }),
+        &restricted_cap,
+    )
+    .unwrap();
+    assert_eq!(restored.expose_value()["content"], prefixed_source);
+    assert_eq!(restored.restored_count(), 1);
+    assert_eq!(restored.unknown_placeholders(), []);
+
+    // Deterministically locate a session key producing an all-digit 16-hex placeholder (`0-9` only)
+    // and verify suffix `_<16hex>` adjacency never hides or corrupts it.
+    let digit_secret = "DigitSuffixFixtureSecret_0123456789";
+    let (digit_obf, digit_placeholder) = (1_u32..50_000)
+        .find_map(|seed| {
+            let mut key_bytes = [0_u8; 32];
+            key_bytes[..4].copy_from_slice(&seed.to_le_bytes());
+            key_bytes[31] = 1;
+            let key = SessionHmacKey::from_bytes(key_bytes).ok()?;
+            let candidate_obf = SecretObfuscator::with_key(key, SecretsConfig::default()).ok()?;
+            let token = candidate_obf
+                .register_secret(
+                    SecretValue::new(digit_secret).ok()?,
+                    SecretKind::CustomRule,
+                    None,
+                )
+                .ok()?;
+            let (_, hex_suffix) = token.as_str().rsplit_once('_')?;
+            if hex_suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+                Some((candidate_obf, token))
+            } else {
+                None
+            }
+        })
+        .expect("should deterministically find an all-digit 16-hex HMAC tag");
+
+    let suffixed_source = format!("note: OMS_SECRET_X_{digit_secret}_abcdef0123456789\n");
+    let suffixed_obf = digit_obf.obfuscate_text(&suffixed_source).unwrap();
+    assert_eq!(
+        suffixed_obf.text,
+        format!("note: OMS_SECRET_X_{digit_placeholder}_abcdef0123456789\n")
+    );
+    assert!(digit_obf.contains_known_placeholder(&suffixed_obf.text));
+    assert!(digit_obf.contains_known_placeholder(&format!("{digit_placeholder}_abcdef0123456789")));
+    assert!(matches!(
+        deobfuscate_tool_arguments(
+            &digit_obf,
+            &json!({ "path": format!("{digit_placeholder}_abcdef0123456789"), "content": "benign" }),
+            &restricted_cap,
+        ),
+        Err(SecretsError::DeobfuscationDenied { .. })
+    ));
+
+    let suffixed_second = digit_obf.obfuscate_text(&suffixed_obf.text).unwrap();
+    assert_eq!(suffixed_second.text, suffixed_obf.text);
+    assert_eq!(suffixed_second.replacements_made, 0);
+
+    let suffixed_restored = deobfuscate_tool_arguments(
+        &digit_obf,
+        &json!({ "path": "config.txt", "content": suffixed_obf.text }),
+        &restricted_cap,
+    )
+    .unwrap();
+    assert_eq!(suffixed_restored.expose_value()["content"], suffixed_source);
+    assert_eq!(suffixed_restored.restored_count(), 1);
+    assert_eq!(suffixed_restored.unknown_placeholders(), []);
+}
+
+#[test]
+fn deobfuscation_enforces_output_input_bounds_and_handles_many_unknown_placeholders_linearly() {
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let max_secret = "S".repeat(MAX_SECRET_VALUE_BYTES);
+    let big_placeholder = obfuscator
+        .register_secret(
+            SecretValue::new(&max_secret).unwrap(),
+            SecretKind::CustomRule,
+            None,
+        )
+        .unwrap();
+
+    let write_cap = TargetCapability::from_capability(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    });
+
+    // Positive control: small bounded repetition restores cleanly.
+    let small_payload = json!({ "content": format!("{big_placeholder}\n{big_placeholder}") });
+    let small_ok = deobfuscate_tool_arguments(&obfuscator, &small_payload, &write_cap).unwrap();
+    assert_eq!(small_ok.restored_count(), 2);
+    assert_eq!(
+        small_ok.expose_value()["content"].as_str().unwrap().len(),
+        MAX_SECRET_VALUE_BYTES * 2 + 1
+    );
+
+    // Amplification within a single string exceeding MAX_DEOBFUSCATED_OUTPUT_BYTES fails closed
+    // without allocating expanded memory.
+    let repeats_over_budget = (MAX_DEOBFUSCATED_OUTPUT_BYTES / MAX_SECRET_VALUE_BYTES) + 8;
+    let amplified_single = json!({
+        "content": big_placeholder.as_str().repeat(repeats_over_budget),
+    });
+    assert!(matches!(
+        deobfuscate_tool_arguments(&obfuscator, &amplified_single, &write_cap),
+        Err(SecretsError::LimitExceeded {
+            resource: "deobfuscated_output_bytes",
+            limit: MAX_DEOBFUSCATED_OUTPUT_BYTES,
+        })
+    ));
+
+    // Amplification split across many array elements also fails closed on aggregate output budget.
+    let amplified_array = json!({
+        "chunks": vec![big_placeholder.as_str(); repeats_over_budget],
+    });
+    assert!(matches!(
+        deobfuscate_tool_arguments(&obfuscator, &amplified_array, &write_cap),
+        Err(SecretsError::LimitExceeded {
+            resource: "deobfuscated_output_bytes",
+            limit: MAX_DEOBFUSCATED_OUTPUT_BYTES,
+        })
+    ));
+
+    // Oversized input exceeding MAX_SCAN_INPUT_BYTES fails closed in deobfuscation and JSON scans.
+    let oversized_text = "x".repeat(MAX_SCAN_INPUT_BYTES + 1);
+    assert!(matches!(
+        deobfuscate_tool_arguments(
+            &obfuscator,
+            &json!({ "content": &oversized_text }),
+            &write_cap
+        ),
+        Err(SecretsError::LimitExceeded {
+            resource: "deobfuscate_input_bytes",
+            limit: MAX_SCAN_INPUT_BYTES,
+        })
+    ));
+    assert!(matches!(
+        obfuscator.contains_known_placeholder_json(&json!({ "content": &oversized_text })),
+        Err(SecretsError::LimitExceeded {
+            resource: "deobfuscate_input_bytes",
+            limit: MAX_SCAN_INPUT_BYTES,
+        })
+    ));
+
+    // Tens of thousands of distinct unknown placeholders deduplicate in O(N) time without quadratic
+    // slowdown, and inputs exceeding MAX_SCAN_SPANS distinct unknowns fail closed.
+    let unique_count = 25_000_usize;
+    let mut fake_tokens = String::with_capacity(unique_count * 35);
+    for idx in 0..unique_count {
+        write!(fake_tokens, "OMS_SECRET_FAKE_{idx:016x} ").unwrap();
+    }
+    let unknown_result =
+        deobfuscate_tool_arguments(&obfuscator, &json!({ "content": fake_tokens }), &write_cap)
+            .unwrap();
+    assert_eq!(unknown_result.restored_count(), 0);
+    assert_eq!(unknown_result.unknown_placeholders().len(), unique_count);
+
+    let over_unknown_cap = MAX_SCAN_SPANS + 16;
+    let mut excessive_fakes = String::with_capacity(over_unknown_cap * 35);
+    for idx in 0..over_unknown_cap {
+        write!(excessive_fakes, "OMS_SECRET_FAKE_{idx:016x} ").unwrap();
+    }
+    assert!(matches!(
+        deobfuscate_tool_arguments(
+            &obfuscator,
+            &json!({ "content": excessive_fakes }),
+            &write_cap,
+        ),
+        Err(SecretsError::LimitExceeded {
+            resource: "unknown_placeholders",
+            limit: MAX_SCAN_SPANS,
+        })
+    ));
+}
+
+#[test]
+fn outbound_tool_output_obfuscates_artifact_names_artifact_labels_and_redacted_reasons() {
+    let openai_key = synthetic_openai_key();
+    let aws_key = synthetic_aws_access_key();
+    let named_secret = "ToolMetadataNamedSecret_0123456789";
+
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let _ = obfuscator
+        .register_secret(
+            SecretValue::new(named_secret).unwrap(),
+            SecretKind::Named,
+            Some("METADATA_KEY"),
+        )
+        .unwrap();
+
+    let raw_output = ToolOutput {
+        content_blocks: vec![
+            ContentBlock::ArtifactRef {
+                blob_ref: BlobRef::new("blob-001").unwrap(),
+                media_type: "text/plain".to_owned(),
+                label: Some(format!("Captured credential {openai_key}")),
+            },
+            ContentBlock::ArtifactRef {
+                blob_ref: BlobRef::new("blob-002").unwrap(),
+                media_type: "text/plain".to_owned(),
+                label: None,
+            },
+            ContentBlock::Redacted {
+                reason: format!("Redacted block containing {aws_key}"),
+                digest: None,
+            },
+        ],
+        details_json: json!({}),
+        is_error: false,
+        artifacts: vec![ToolArtifact {
+            name: format!("dump-{named_secret}.log"),
+            media_type: "text/plain".to_owned(),
+            blob_ref: BlobRef::new("blob-003").unwrap(),
+            digest: ContentDigest::sha256_of(b"artifact-bytes"),
+            byte_size: 42,
+        }],
+    };
+
+    let safe_output = obfuscator.obfuscate_tool_output(&raw_output).unwrap();
+    let serialized = serde_json::to_string(&safe_output).unwrap();
+    assert!(!serialized.contains(&openai_key));
+    assert!(!serialized.contains(&aws_key));
+    assert!(!serialized.contains(named_secret));
+    assert!(serialized.contains("OMS_SECRET_OPENAI_"));
+    assert!(serialized.contains("OMS_SECRET_AWS_KEY_"));
+    assert!(serialized.contains("OMS_SECRET_METADATA_KEY_"));
+
+    assert_eq!(safe_output.artifacts.len(), 1);
+    assert_eq!(
+        safe_output.artifacts[0]
+            .name
+            .strip_prefix("dump-")
+            .and_then(|rest| rest.strip_suffix(".log"))
+            .map(|mid| mid.starts_with("OMS_SECRET_METADATA_KEY_")),
+        Some(true)
+    );
+    assert_eq!(safe_output.artifacts[0].byte_size, 42);
+    assert!(matches!(
+        &safe_output.content_blocks[1],
+        ContentBlock::ArtifactRef { label: None, .. }
+    ));
 }

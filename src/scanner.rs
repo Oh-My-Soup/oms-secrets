@@ -38,8 +38,12 @@ pub struct DetectedSecretSpan {
     pub masked_preview: String,
     /// Optional custom friendly placeholder label from a rule.
     pub friendly_name: Option<String>,
-    /// Internal priority for deterministic overlap resolution (lower wins).
+    /// Internal priority for deterministic overlap resolution (lower wins on equal span length).
     pub(crate) priority: u8,
+    /// True when matched solely by an untrusted project rule.
+    pub(crate) untrusted: bool,
+    /// True when matched by a built-in vendor credential pattern.
+    pub(crate) from_builtin: bool,
 }
 
 impl fmt::Debug for DetectedSecretSpan {
@@ -129,62 +133,10 @@ impl CredentialScanner {
 
         let mut raw_spans: Vec<DetectedSecretSpan> = Vec::new();
 
-        // 1. Declarative `.oms/secrets.yml` rules (priority 0).
-        for (rule_index, rule) in self.rules.iter().enumerate() {
-            match &rule.matcher {
-                RuleMatcher::Plain(secret) => {
-                    let needle = secret.expose_secret();
-                    if needle.is_empty() {
-                        continue;
-                    }
-                    let mut offset = 0_usize;
-                    while let Some(tail) = text.get(offset..) {
-                        let Some(rel) = tail.find(needle) else {
-                            break;
-                        };
-                        let start = offset.saturating_add(rel);
-                        let end = start.saturating_add(needle.len());
-                        if !self.allowlist.is_value_allowed(needle) {
-                            push_detected_span(
-                                &mut raw_spans,
-                                DetectedSecretSpan {
-                                    start,
-                                    end,
-                                    kind: SecretKind::CustomRule,
-                                    rule_name: format!("custom_plain_{rule_index}"),
-                                    masked_preview: masked_secret_preview(needle),
-                                    friendly_name: rule.friendly_name.clone(),
-                                    priority: 0,
-                                },
-                            )?;
-                        }
-                        offset = end;
-                    }
-                }
-                RuleMatcher::Regex { compiled, .. } => {
-                    for matched in compiled.find_iter(text) {
-                        let slice = matched.as_str();
-                        if slice.is_empty() || self.allowlist.is_value_allowed(slice) {
-                            continue;
-                        }
-                        push_detected_span(
-                            &mut raw_spans,
-                            DetectedSecretSpan {
-                                start: matched.start(),
-                                end: matched.end(),
-                                kind: SecretKind::CustomRule,
-                                rule_name: format!("custom_regex_{rule_index}"),
-                                masked_preview: masked_secret_preview(slice),
-                                friendly_name: rule.friendly_name.clone(),
-                                priority: 0,
-                            },
-                        )?;
-                    }
-                }
-            }
-        }
+        // 1. Trusted declarative `.oms/secrets.yml` rules (priority 0).
+        self.collect_declarative_rule_spans(text, false, &mut raw_spans)?;
 
-        // 2. Built-in vendor credential patterns (priority 1..=3).
+        // 2. Built-in vendor credential patterns (priority 0..=3).
         if self.options.builtin_patterns {
             let patterns = builtin_patterns()?;
             let text_lower = text.to_ascii_lowercase();
@@ -222,6 +174,8 @@ impl CredentialScanner {
                             masked_preview: masked_secret_preview(secret_slice),
                             friendly_name: None,
                             priority: pattern.priority,
+                            untrusted: false,
+                            from_builtin: true,
                         },
                     )?;
                 }
@@ -233,7 +187,102 @@ impl CredentialScanner {
             self.collect_high_entropy_spans(text, &mut raw_spans)?;
         }
 
-        Ok(deduplicate_spans(raw_spans))
+        // 4. Untrusted project rules (evaluated last, capped gracefully, disjoint from trusted).
+        self.collect_declarative_rule_spans(text, true, &mut raw_spans)?;
+
+        Ok(deduplicate_spans(text, raw_spans))
+    }
+
+    fn collect_declarative_rule_spans(
+        &self,
+        text: &str,
+        untrusted_only: bool,
+        raw_spans: &mut Vec<DetectedSecretSpan>,
+    ) -> Result<(), SecretsError> {
+        for (rule_index, rule) in self.rules.iter().enumerate() {
+            if rule.untrusted_source != untrusted_only {
+                continue;
+            }
+            let min_len = if untrusted_only {
+                MIN_OBFUSCATE_SECRET_LEN
+            } else {
+                1
+            };
+            let friendly_name = if untrusted_only {
+                None
+            } else {
+                rule.friendly_name.clone()
+            };
+            match &rule.matcher {
+                RuleMatcher::Plain(secret) => {
+                    let needle = secret.expose_secret();
+                    if needle.len() < min_len || needle.len() > MAX_SECRET_VALUE_BYTES {
+                        continue;
+                    }
+                    let mut offset = 0_usize;
+                    while let Some(tail) = text.get(offset..) {
+                        let Some(rel) = tail.find(needle) else {
+                            break;
+                        };
+                        let start = offset.saturating_add(rel);
+                        let end = start.saturating_add(needle.len());
+                        if !self.allowlist.is_value_allowed(needle) {
+                            let span = DetectedSecretSpan {
+                                start,
+                                end,
+                                kind: SecretKind::CustomRule,
+                                rule_name: format!("custom_plain_{rule_index}"),
+                                masked_preview: masked_secret_preview(needle),
+                                friendly_name: friendly_name.clone(),
+                                priority: 0,
+                                untrusted: untrusted_only,
+                                from_builtin: false,
+                            };
+                            if untrusted_only {
+                                if raw_spans.len() >= MAX_SCAN_SPANS {
+                                    return Ok(());
+                                }
+                                raw_spans.push(span);
+                            } else {
+                                push_detected_span(raw_spans, span)?;
+                            }
+                        }
+                        offset = end;
+                    }
+                }
+                RuleMatcher::Regex { compiled, .. } => {
+                    for matched in compiled.find_iter(text) {
+                        let slice = matched.as_str();
+                        if slice.len() < min_len
+                            || slice.len() > MAX_SECRET_VALUE_BYTES
+                            || self.allowlist.is_value_allowed(slice)
+                        {
+                            continue;
+                        }
+                        let span = DetectedSecretSpan {
+                            start: matched.start(),
+                            end: matched.end(),
+                            kind: SecretKind::CustomRule,
+                            rule_name: format!("custom_regex_{rule_index}"),
+                            masked_preview: masked_secret_preview(slice),
+                            friendly_name: friendly_name.clone(),
+                            priority: 0,
+                            untrusted: untrusted_only,
+                            from_builtin: false,
+                        };
+                        if untrusted_only {
+                            if raw_spans.len() >= MAX_SCAN_SPANS {
+                                return Ok(());
+                            }
+                            raw_spans.push(span);
+                        } else {
+                            push_detected_span(raw_spans, span)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn collect_high_entropy_spans(
@@ -241,31 +290,42 @@ impl CredentialScanner {
         text: &str,
         out: &mut Vec<DetectedSecretSpan>,
     ) -> Result<(), SecretsError> {
-        // Check standalone single-token text (e.g. pasted secret).
+        // Evaluate single-line `KEY=VALUE` assignments before standalone single-token detection so
+        // `allowlist.env_vars` / `allowlist.values` are honored and `KEY=` is never swallowed.
         let trimmed = text.trim();
-        if !trimmed.is_empty()
-            && !trimmed.contains(char::is_whitespace)
-            && !self.allowlist.is_value_allowed(trimmed)
-            && is_high_entropy_secret(trimmed)
-        {
+        let is_single_token = !trimmed.is_empty() && !trimmed.contains(char::is_whitespace);
+        let single_token_is_env_assignment =
+            is_single_token && extract_env_assignment(trimmed).is_some();
+
+        if is_single_token && !single_token_is_env_assignment {
             let start = text.len().saturating_sub(text.trim_start().len());
             let end = start.saturating_add(trimmed.len());
-            push_detected_span(
-                out,
-                DetectedSecretSpan {
-                    start,
-                    end,
-                    kind: SecretKind::HighEntropy,
-                    rule_name: "high_entropy_token".to_owned(),
-                    masked_preview: masked_secret_preview(trimmed),
-                    friendly_name: None,
-                    priority: 5,
-                },
-            )?;
+            let overlaps_builtin = out
+                .iter()
+                .any(|span| span.from_builtin && span.start < end && start < span.end);
+            if !overlaps_builtin
+                && !self.allowlist.is_value_allowed(trimmed)
+                && is_high_entropy_secret(trimmed)
+            {
+                push_detected_span(
+                    out,
+                    DetectedSecretSpan {
+                        start,
+                        end,
+                        kind: SecretKind::HighEntropy,
+                        rule_name: "high_entropy_token".to_owned(),
+                        masked_preview: masked_secret_preview(trimmed),
+                        friendly_name: None,
+                        priority: 5,
+                        untrusted: false,
+                        from_builtin: false,
+                    },
+                )?;
+            }
             return Ok(());
         }
 
-        // Scan line-by-line for `ENV_KEY=value` or `key: value` secret assignments.
+        // Scan line-by-line for `ENV_KEY=value` secret assignments.
         let mut line_offset = 0_usize;
         for raw_line in text.split('\n') {
             let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -286,6 +346,8 @@ impl CredentialScanner {
                             masked_preview: masked_secret_preview(val_slice),
                             friendly_name: None,
                             priority: 4,
+                            untrusted: false,
+                            from_builtin: false,
                         },
                     )?;
                 }
@@ -316,7 +378,8 @@ fn extract_env_assignment(line: &str) -> Option<(&str, usize, &str)> {
     };
     let eq_pos = after_export.find('=')?;
     let raw_key = after_export.get(..eq_pos)?.trim();
-    if raw_key.is_empty()
+    let first_key_byte = raw_key.as_bytes().first().copied()?;
+    if !(first_key_byte.is_ascii_alphabetic() || first_key_byte == b'_')
         || !raw_key
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
@@ -340,11 +403,15 @@ fn extract_env_assignment(line: &str) -> Option<(&str, usize, &str)> {
         let inner = after_quote.get(..close)?;
         return Some((raw_key, val_base_offset.saturating_add(1), inner));
     }
+    if val_ws_trimmed.starts_with('#') {
+        return None;
+    }
     let token_end = val_ws_trimmed
-        .find(|ch: char| ch.is_whitespace() || ch == '#')
+        .find(char::is_whitespace)
         .unwrap_or(val_ws_trimmed.len());
     let token = val_ws_trimmed.get(..token_end)?;
-    if token.is_empty() {
+    // Reject empty values and bare trailing `=` (which appears on base64 `==` padding).
+    if token.is_empty() || token == "=" {
         return None;
     }
     Some((raw_key, val_base_offset, token))
@@ -364,29 +431,109 @@ fn push_detected_span(
     Ok(())
 }
 
-/// Deterministically resolve overlapping spans in `O(N log N)` time by lowest `priority`, then
-/// longest match, then earliest start offset (`CS-37`).
-pub(crate) fn deduplicate_spans(mut spans: Vec<DetectedSecretSpan>) -> Vec<DetectedSecretSpan> {
-    if spans.len() <= 1 {
+/// Deterministically resolve overlapping spans in `O(N log N)` time: trusted spans run first
+/// ordered by longest match, then lowest `priority`, then earliest start offset (merging partial
+/// overlaps within [`MAX_SECRET_VALUE_BYTES`]); untrusted spans may only occupy disjoint gaps.
+pub(crate) fn deduplicate_spans(
+    text: &str,
+    spans: Vec<DetectedSecretSpan>,
+) -> Vec<DetectedSecretSpan> {
+    if spans.is_empty() {
         return spans;
     }
-    spans.sort_by(|left, right| {
-        left.priority
-            .cmp(&right.priority)
-            .then_with(|| {
-                right
-                    .end
-                    .saturating_sub(right.start)
-                    .cmp(&left.end.saturating_sub(left.start))
-            })
-            .then_with(|| left.start.cmp(&right.start))
-    });
 
-    let mut accepted: BTreeMap<usize, DetectedSecretSpan> = BTreeMap::new();
-    for candidate in spans {
-        if candidate.start >= candidate.end {
+    let mut trusted_spans = Vec::new();
+    let mut untrusted_spans = Vec::new();
+    for span in spans {
+        if span.start >= span.end {
             continue;
         }
+        if span.untrusted {
+            untrusted_spans.push(span);
+        } else {
+            trusted_spans.push(span);
+        }
+    }
+
+    let sort_spans = |items: &mut [DetectedSecretSpan]| {
+        items.sort_by(|left, right| {
+            right
+                .end
+                .saturating_sub(right.start)
+                .cmp(&left.end.saturating_sub(left.start))
+                .then_with(|| left.priority.cmp(&right.priority))
+                .then_with(|| left.start.cmp(&right.start))
+        });
+    };
+
+    sort_spans(&mut trusted_spans);
+    sort_spans(&mut untrusted_spans);
+
+    let mut accepted: BTreeMap<usize, DetectedSecretSpan> = BTreeMap::new();
+    for candidate in trusted_spans {
+        let mut keys = Vec::new();
+        if let Some((&prev_key, prev_span)) = accepted.range(..=candidate.start).next_back() {
+            if prev_span.end > candidate.start {
+                keys.push(prev_key);
+            }
+        }
+        for (&next_key, next_span) in accepted.range(candidate.start..) {
+            if next_span.start >= candidate.end {
+                break;
+            }
+            if keys.last().copied() != Some(next_key) {
+                keys.push(next_key);
+            }
+        }
+
+        if keys.is_empty() {
+            accepted.insert(candidate.start, candidate);
+            continue;
+        }
+        if keys.len() == 1 {
+            if let Some(only_key) = keys.first() {
+                if let Some(existing) = accepted.get(only_key) {
+                    if existing.start <= candidate.start && existing.end >= candidate.end {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let mut merged_start = candidate.start;
+        let mut merged_end = candidate.end;
+        let mut winner = candidate;
+        for key in &keys {
+            let Some(existing) = accepted.get(key) else {
+                continue;
+            };
+            merged_start = merged_start.min(existing.start);
+            merged_end = merged_end.max(existing.end);
+            let existing_len = existing.end.saturating_sub(existing.start);
+            let winner_len = winner.end.saturating_sub(winner.start);
+            if existing_len > winner_len
+                || (existing_len == winner_len && existing.priority < winner.priority)
+            {
+                winner.kind = existing.kind;
+                winner.rule_name.clone_from(&existing.rule_name);
+                winner.friendly_name.clone_from(&existing.friendly_name);
+                winner.priority = existing.priority;
+                winner.from_builtin = existing.from_builtin;
+            }
+        }
+        if merged_end.saturating_sub(merged_start) <= MAX_SECRET_VALUE_BYTES {
+            for key in &keys {
+                accepted.remove(key);
+            }
+            let merged_slice = text.get(merged_start..merged_end).unwrap_or("");
+            winner.start = merged_start;
+            winner.end = merged_end;
+            winner.masked_preview = masked_secret_preview(merged_slice);
+            accepted.insert(merged_start, winner);
+        }
+    }
+
+    for candidate in untrusted_spans {
         let overlaps_prev = accepted
             .range(..=candidate.start)
             .next_back()
@@ -403,6 +550,7 @@ pub(crate) fn deduplicate_spans(mut spans: Vec<DetectedSecretSpan>) -> Vec<Detec
         }
         accepted.insert(candidate.start, candidate);
     }
+
     accepted.into_values().collect()
 }
 
