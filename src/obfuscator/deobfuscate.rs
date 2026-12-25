@@ -8,7 +8,7 @@
 
 use std::{collections::HashSet, fmt, mem};
 
-use oms_contracts::{CapabilitySpec, ToolInvocation};
+use oms_contracts::{CapabilitySpec, SecretHandleId, ToolInvocation};
 use oms_security_runtime::parse_canonical_origin;
 use serde_json::{Map, Value};
 use zeroize::{Zeroize as _, Zeroizing};
@@ -229,11 +229,12 @@ impl TargetCapability {
                     .iter()
                     .find(|cap| match cap {
                         CapabilitySpec::SecretUse {
+                            secret_handle,
                             destination_origin: cap_origin,
                             operation,
-                            ..
                         } => {
-                            !operation.trim().is_empty()
+                            !secret_handle.as_str().trim().is_empty()
+                                && !operation.trim().is_empty()
                                 && parse_canonical_origin(cap_origin)
                                     .is_ok_and(|granted| granted == expected)
                         }
@@ -274,13 +275,19 @@ impl TargetCapability {
             (
                 DeobfuscationSink::BrokeredSecretTool { destination_origin },
                 CapabilitySpec::SecretUse {
+                    secret_handle,
                     destination_origin: cap_origin,
                     operation,
-                    ..
                 },
             ) => {
                 let expected = canonicalize_origin(destination_origin, self.sink.label())?;
                 let granted = canonicalize_origin(cap_origin, self.sink.label())?;
+                if secret_handle.as_str().trim().is_empty() {
+                    return Err(SecretsError::DeobfuscationDenied {
+                        sink: self.sink.label().to_owned(),
+                        reason: "secret_use secret_handle must not be empty".to_owned(),
+                    });
+                }
                 if operation.trim().is_empty() {
                     return Err(SecretsError::DeobfuscationDenied {
                         sink: self.sink.label().to_owned(),
@@ -550,11 +557,23 @@ impl DeobfuscateBudget {
     }
 }
 
+/// Mutable traversal state shared across recursive JSON deobfuscation.
+struct DeobfuscateState<'a> {
+    obfuscator: &'a SecretObfuscator,
+    sink_label: &'a str,
+    authorized_handle: Option<&'a SecretHandleId>,
+    budget: DeobfuscateBudget,
+    restored_count: usize,
+    unknown_placeholders: Vec<SecretPlaceholder>,
+    seen_unknown: HashSet<SecretPlaceholder>,
+}
+
 /// Losslessly restore `OMS_SECRET_<KIND>_<16hex>` placeholders inside `json_value` ONLY when
 /// `target_cap` explicitly authorizes secret restoration.
 ///
 /// Object keys (tool parameter names) are never rewritten. Disallowed sinks (`ShellExec`,
-/// `NetworkEgress`, `LogOrTranscript`, `ReadOnlyTool`) and mismatched capabilities fail closed
+/// `NetworkEgress`, `LogOrTranscript`, `ReadOnlyTool`), mismatched capabilities, and
+/// cross-secret placeholders not authorized by `SecretUse::secret_handle` fail closed
 /// immediately before any secret lookup occurs (`CS-34`, `CS-54`, `R19`).
 pub fn deobfuscate_tool_arguments(
     obfuscator: &SecretObfuscator,
@@ -563,38 +582,52 @@ pub fn deobfuscate_tool_arguments(
 ) -> Result<DeobfuscatedArguments, SecretsError> {
     target_cap.validate_authorized()?;
 
-    let mut budget = DeobfuscateBudget::new();
-    let mut restored_count = 0_usize;
-    let mut unknown_placeholders = Vec::new();
-    let mut seen_unknown: HashSet<SecretPlaceholder> = HashSet::new();
+    let sink_label = target_cap.sink.label();
+    let authorized_handle = match (&target_cap.sink, &target_cap.capability) {
+        (
+            DeobfuscationSink::BrokeredSecretTool { .. },
+            CapabilitySpec::SecretUse { secret_handle, .. },
+        ) => Some(secret_handle),
+        _ => None,
+    };
+
+    let mut state = DeobfuscateState {
+        obfuscator,
+        sink_label,
+        authorized_handle,
+        budget: DeobfuscateBudget::new(),
+        restored_count: 0,
+        unknown_placeholders: Vec::new(),
+        seen_unknown: HashSet::new(),
+    };
 
     let restored = match &target_cap.allowed_argument_fields {
         Some(allowed_fields) => {
             let Value::Object(map) = json_value else {
                 return Err(SecretsError::DeobfuscationDenied {
-                    sink: target_cap.sink.label().to_owned(),
+                    sink: sink_label.to_owned(),
                     reason: "allowed_argument_fields requires a JSON object argument payload"
                         .to_owned(),
                 });
             };
-            budget.visit_node()?;
+            state.budget.visit_node()?;
 
             // Pre-check EVERY disallowed field before restoring ANY allowed field so a denied call
             // never materializes raw secret bytes in memory.
             for (key, field_val) in map {
                 let field_allowed = allowed_fields.iter().any(|allowed| allowed == key);
                 if !field_allowed {
-                    budget.charge_input(key.len())?;
-                    budget.charge_output(key.len())?;
+                    state.budget.charge_input(key.len())?;
+                    state.budget.charge_output(key.len())?;
                     if contains_session_placeholder_in_json_budgeted(
                         obfuscator,
                         field_val,
                         1,
-                        &mut budget,
+                        &mut state.budget,
                         true,
                     )? {
                         return Err(SecretsError::DeobfuscationDenied {
-                            sink: target_cap.sink.label().to_owned(),
+                            sink: sink_label.to_owned(),
                             reason: format!(
                                 "secret placeholder is not permitted in argument field `{key}`"
                             ),
@@ -607,17 +640,9 @@ pub fn deobfuscate_tool_arguments(
             for (key, field_val) in map {
                 let field_allowed = allowed_fields.iter().any(|allowed| allowed == key);
                 if field_allowed {
-                    budget.charge_input(key.len())?;
-                    budget.charge_output(key.len())?;
-                    let mapped = walk_deobfuscate(
-                        obfuscator,
-                        field_val,
-                        1,
-                        &mut budget,
-                        &mut restored_count,
-                        &mut unknown_placeholders,
-                        &mut seen_unknown,
-                    )?;
+                    state.budget.charge_input(key.len())?;
+                    state.budget.charge_output(key.len())?;
+                    let mapped = walk_deobfuscate(&mut state, field_val, 1)?;
                     out.insert(key.clone(), mapped);
                 } else {
                     out.insert(key.clone(), field_val.clone());
@@ -625,32 +650,20 @@ pub fn deobfuscate_tool_arguments(
             }
             out.into_value()
         }
-        None => walk_deobfuscate(
-            obfuscator,
-            json_value,
-            0,
-            &mut budget,
-            &mut restored_count,
-            &mut unknown_placeholders,
-            &mut seen_unknown,
-        )?,
+        None => walk_deobfuscate(&mut state, json_value, 0)?,
     };
 
     Ok(DeobfuscatedArguments {
         value: restored,
-        restored_count,
-        unknown_placeholders,
+        restored_count: state.restored_count,
+        unknown_placeholders: state.unknown_placeholders,
     })
 }
 
 fn walk_deobfuscate(
-    obfuscator: &SecretObfuscator,
+    state: &mut DeobfuscateState<'_>,
     value: &Value,
     depth: usize,
-    budget: &mut DeobfuscateBudget,
-    restored_count: &mut usize,
-    unknown_placeholders: &mut Vec<SecretPlaceholder>,
-    seen_unknown: &mut HashSet<SecretPlaceholder>,
 ) -> Result<Value, SecretsError> {
     if depth > MAX_JSON_WALK_DEPTH {
         return Err(SecretsError::LimitExceeded {
@@ -658,32 +671,17 @@ fn walk_deobfuscate(
             limit: MAX_JSON_WALK_DEPTH,
         });
     }
-    budget.visit_node()?;
+    state.budget.visit_node()?;
     match value {
         Value::String(text) => {
-            let replaced = deobfuscate_string_single_pass(
-                obfuscator,
-                text,
-                budget,
-                restored_count,
-                unknown_placeholders,
-                seen_unknown,
-            )?;
+            let replaced = deobfuscate_string_single_pass(state, text)?;
             Ok(Value::String(replaced))
         }
         Value::Array(items) => {
             let mut out = ZeroizingJsonVec::with_capacity(items.len());
             let next_depth = depth.saturating_add(1);
             for item in items {
-                out.push(walk_deobfuscate(
-                    obfuscator,
-                    item,
-                    next_depth,
-                    budget,
-                    restored_count,
-                    unknown_placeholders,
-                    seen_unknown,
-                )?);
+                out.push(walk_deobfuscate(state, item, next_depth)?);
             }
             Ok(out.into_value())
         }
@@ -691,20 +689,9 @@ fn walk_deobfuscate(
             let mut out = ZeroizingJsonMap::with_capacity(map.len());
             let next_depth = depth.saturating_add(1);
             for (key, field_val) in map {
-                budget.charge_input(key.len())?;
-                budget.charge_output(key.len())?;
-                out.insert(
-                    key.clone(),
-                    walk_deobfuscate(
-                        obfuscator,
-                        field_val,
-                        next_depth,
-                        budget,
-                        restored_count,
-                        unknown_placeholders,
-                        seen_unknown,
-                    )?,
-                );
+                state.budget.charge_input(key.len())?;
+                state.budget.charge_output(key.len())?;
+                out.insert(key.clone(), walk_deobfuscate(state, field_val, next_depth)?);
             }
             Ok(out.into_value())
         }
@@ -713,36 +700,49 @@ fn walk_deobfuscate(
 }
 
 fn deobfuscate_string_single_pass(
-    obfuscator: &SecretObfuscator,
+    state: &mut DeobfuscateState<'_>,
     text: &str,
-    budget: &mut DeobfuscateBudget,
-    restored_count: &mut usize,
-    unknown_placeholders: &mut Vec<SecretPlaceholder>,
-    seen_unknown: &mut HashSet<SecretPlaceholder>,
 ) -> Result<String, SecretsError> {
-    budget.charge_input(text.len())?;
+    state.budget.charge_input(text.len())?;
     if !text.contains(PLACEHOLDER_PREFIX) {
-        budget.charge_output(text.len())?;
+        state.budget.charge_output(text.len())?;
         return Ok(text.to_owned());
     }
 
     let (known_spans, mut out) = {
-        let guard = obfuscator.read_table();
+        let guard = state.obfuscator.read_table();
         let known_spans = collect_known_placeholder_ranges_with_table(&guard, text);
         if known_spans.is_empty() {
             drop(guard);
-            budget.charge_output(text.len())?;
-            collect_unknown_placeholders(text, unknown_placeholders, seen_unknown)?;
+            state.budget.charge_output(text.len())?;
+            collect_unknown_placeholders(
+                text,
+                &mut state.unknown_placeholders,
+                &mut state.seen_unknown,
+            )?;
             return Ok(text.to_owned());
         }
 
-        // Pre-validate exact expanded output byte length BEFORE allocating so repeated large
-        // secrets fail closed without amplifying heap memory.
+        // Pre-validate secret_handle authorization and exact expanded output byte length BEFORE
+        // allocating so unauthorized cross-secret placeholders or amplification payloads fail
+        // closed without materializing raw secret bytes.
         let mut expected_len = 0_usize;
         let mut cursor = 0_usize;
         for &(span_start, span_end) in &known_spans {
+            let token_slice = text.get(span_start..span_end).unwrap_or("");
+            if let Some(handle) = state.authorized_handle {
+                if !guard.is_placeholder_authorized_for_handle(token_slice, handle) {
+                    return Err(SecretsError::DeobfuscationDenied {
+                        sink: state.sink_label.to_owned(),
+                        reason:
+                            "placeholder is not authorized by the granted secret_use secret_handle"
+                                .to_owned(),
+                    });
+                }
+            }
+
             let gap_len = span_start.saturating_sub(cursor);
-            budget.charge_output(gap_len)?;
+            state.budget.charge_output(gap_len)?;
             expected_len =
                 expected_len
                     .checked_add(gap_len)
@@ -751,11 +751,10 @@ fn deobfuscate_string_single_pass(
                         limit: MAX_DEOBFUSCATED_OUTPUT_BYTES,
                     })?;
 
-            let token_slice = text.get(span_start..span_end).unwrap_or("");
             let secret_len = guard
                 .lookup_by_placeholder_str(token_slice)
                 .map_or(token_slice.len(), crate::types::SecretValue::len);
-            budget.charge_output(secret_len)?;
+            state.budget.charge_output(secret_len)?;
             expected_len =
                 expected_len
                     .checked_add(secret_len)
@@ -766,7 +765,7 @@ fn deobfuscate_string_single_pass(
             cursor = span_end;
         }
         let tail_len = text.len().saturating_sub(cursor);
-        budget.charge_output(tail_len)?;
+        state.budget.charge_output(tail_len)?;
         expected_len = expected_len
             .checked_add(tail_len)
             .ok_or(SecretsError::LimitExceeded {
@@ -783,7 +782,7 @@ fn deobfuscate_string_single_pass(
             let token_slice = text.get(span_start..span_end).unwrap_or("");
             if let Some(raw_secret) = guard.lookup_by_placeholder_str(token_slice) {
                 built.push_str(raw_secret.expose_secret());
-                *restored_count = restored_count.saturating_add(1);
+                state.restored_count = state.restored_count.saturating_add(1);
             } else {
                 built.push_str(token_slice);
             }
@@ -800,12 +799,20 @@ fn deobfuscate_string_single_pass(
     let mut gap_cursor = 0_usize;
     for (span_start, span_end) in known_spans {
         if let Some(gap) = text.get(gap_cursor..span_start) {
-            collect_unknown_placeholders(gap, unknown_placeholders, seen_unknown)?;
+            collect_unknown_placeholders(
+                gap,
+                &mut state.unknown_placeholders,
+                &mut state.seen_unknown,
+            )?;
         }
         gap_cursor = span_end;
     }
     if let Some(tail) = text.get(gap_cursor..) {
-        collect_unknown_placeholders(tail, unknown_placeholders, seen_unknown)?;
+        collect_unknown_placeholders(
+            tail,
+            &mut state.unknown_placeholders,
+            &mut state.seen_unknown,
+        )?;
     }
 
     Ok(mem::take(&mut *out))

@@ -27,7 +27,10 @@ use serde::{Deserialize, Serialize};
 use self::{
     broker::register_user_secret_in_broker,
     crypto::{SecretVaultCipher, generate_row_uuid, user_secret_aad},
-    schema::{db_error, harden_sqlite_db_files, initialize_connection, prepare_private_db_path},
+    schema::{
+        db_error, harden_sqlite_db_files, initialize_connection, open_private_db_connection,
+        verify_vault_key_fingerprint_tx,
+    },
 };
 pub use self::{
     broker::{BrokeredUserSecretHandle, UserSecretBrokerSpec, revoke_brokered_user_secret},
@@ -141,13 +144,11 @@ impl UserSecretStore {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, SecretsError> {
         let path = db_path.as_ref();
-        prepare_private_db_path(path)?;
+        let mut connection = open_private_db_connection(path)?;
         let master_key =
             key_store.load_or_create_key(&vault_locator.service, &vault_locator.account)?;
         let cipher = SecretVaultCipher::new(master_key);
         let fingerprint = cipher.key_fingerprint()?;
-        let mut connection =
-            Connection::open(path).map_err(|error| db_error("open SQLite file", &error))?;
         initialize_connection(&mut connection, true, &fingerprint)?;
         harden_sqlite_db_files(path)?;
         Ok(Self {
@@ -237,6 +238,10 @@ impl UserSecretStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| db_error("begin set transaction", &error))?;
 
+        let cipher = self.cipher.read().unwrap_or_else(PoisonError::into_inner);
+        let active_fingerprint = cipher.key_fingerprint()?;
+        verify_vault_key_fingerprint_tx(&transaction, &active_fingerprint)?;
+
         let existing: Option<(String, i64)> = transaction
             .query_row(
                 "SELECT row_uuid, created_at_unix_ms FROM user_secrets WHERE name = ?1",
@@ -263,11 +268,8 @@ impl UserSecretStore {
         };
 
         let aad = user_secret_aad(name.as_str(), &row_uuid);
-        let sealed = self
-            .cipher
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .seal(value.expose_secret().as_bytes(), &aad)?;
+        let sealed = cipher.seal(value.expose_secret().as_bytes(), &aad)?;
+        drop(cipher);
 
         transaction
             .execute(
@@ -394,13 +396,25 @@ impl UserSecretStore {
 
     /// Delete `@s:<name>` from the store. Returns `true` if a row was removed.
     pub fn delete(&self, name: &SecretName) -> Result<bool, SecretsError> {
-        let conn = self
+        let mut conn = self
             .connection
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let deleted = conn
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| db_error("begin delete transaction", &error))?;
+        let active_fingerprint = self
+            .cipher
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .key_fingerprint()?;
+        verify_vault_key_fingerprint_tx(&transaction, &active_fingerprint)?;
+        let deleted = transaction
             .execute("DELETE FROM user_secrets WHERE name = ?1", [name.as_str()])
             .map_err(|error| db_error("delete user secret", &error))?;
+        transaction
+            .commit()
+            .map_err(|error| db_error("commit delete transaction", &error))?;
         Ok(deleted > 0)
     }
 
@@ -419,6 +433,10 @@ impl UserSecretStore {
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| db_error("begin rename transaction", &error))?;
+
+        let cipher = self.cipher.read().unwrap_or_else(PoisonError::into_inner);
+        let active_fingerprint = cipher.key_fingerprint()?;
+        verify_vault_key_fingerprint_tx(&transaction, &active_fingerprint)?;
 
         let row: Option<(String, String, String, Option<String>, i64, i64)> = transaction
             .query_row(
@@ -469,7 +487,6 @@ impl UserSecretStore {
             });
         }
 
-        let cipher = self.cipher.read().unwrap_or_else(PoisonError::into_inner);
         let old_aad = user_secret_aad(old_name.as_str(), &row_uuid);
         let plaintext = cipher.unseal(&salt, &sealed_data, &old_aad)?;
         let text = String::from_utf8(plaintext.as_slice().to_vec()).map_err(|_| {
@@ -542,6 +559,8 @@ impl UserSecretStore {
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| db_error("begin key rotation transaction", &error))?;
+
+        verify_vault_key_fingerprint_tx(&transaction, &previous_fingerprint)?;
 
         let rows: Vec<(String, String, String, String)> = {
             let mut stmt = transaction

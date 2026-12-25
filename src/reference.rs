@@ -183,23 +183,21 @@ pub fn resolve_references_to_placeholders(
         if resolved.contains_key(&span.name) || unresolved.contains(&span.name) {
             continue;
         }
-        // Prefer an already-active session placeholder before decrypting from the vault.
-        if let Some(existing) = obfuscator.lookup_named_placeholder(&span.name) {
-            resolved.insert(span.name.clone(), existing);
-            continue;
-        }
         match store.register_in_obfuscator(&span.name, obfuscator) {
             Ok(placeholder) => {
                 resolved.insert(span.name.clone(), placeholder);
             }
-            Err(SecretsError::SecretNotFound { name }) => match policy {
-                UnresolvedReferencePolicy::FailClosed => {
-                    return Err(SecretsError::SecretNotFound { name });
+            Err(SecretsError::SecretNotFound { name }) => {
+                obfuscator.unbind_named_secret(&name);
+                match policy {
+                    UnresolvedReferencePolicy::FailClosed => {
+                        return Err(SecretsError::SecretNotFound { name });
+                    }
+                    UnresolvedReferencePolicy::LeaveUnchanged => {
+                        unresolved.push(name);
+                    }
                 }
-                UnresolvedReferencePolicy::LeaveUnchanged => {
-                    unresolved.push(name);
-                }
-            },
+            }
             Err(other) => return Err(other),
         }
     }

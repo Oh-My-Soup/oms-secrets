@@ -694,3 +694,290 @@ fn confined_subdir_scan_ignores_unrelated_file_counts_and_marks_oversized_file_t
 
     drop(store);
 }
+
+#[test]
+fn reference_resolution_reflects_vault_secret_rotation_and_deletion_without_stale_cache() {
+    let dir = TempDir::new().unwrap();
+    let store = UserSecretStore::open_with_private_file_vault(
+        dir.path().join("secrets.db"),
+        dir.path().join("vault"),
+    )
+    .unwrap();
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let write_cap = TargetCapability::from_capability(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    });
+
+    let name = SecretName::parse("deploy.token").unwrap();
+    let value_v1 = "InitialVaultToken_0123456789";
+    let value_v2 = "RotatedVaultToken_9876543210";
+
+    store
+        .set(&name, &SecretValue::new(value_v1).unwrap(), None)
+        .unwrap();
+
+    // First resolution binds `@s:deploy.token` to value_v1.
+    let first = resolve_references_to_placeholders(
+        "TOKEN=@s:deploy.token",
+        &store,
+        &obfuscator,
+        UnresolvedReferencePolicy::FailClosed,
+    )
+    .unwrap();
+    let placeholder_v1 = first.resolved.get(&name).unwrap().clone();
+    let restored_v1 =
+        deobfuscate_tool_arguments(&obfuscator, &json!({ "content": first.text }), &write_cap)
+            .unwrap();
+    assert_eq!(
+        restored_v1.expose_value()["content"],
+        format!("TOKEN={value_v1}")
+    );
+
+    // Rotate the secret in the vault -> next resolution MUST produce the new value's placeholder.
+    store
+        .set(&name, &SecretValue::new(value_v2).unwrap(), None)
+        .unwrap();
+    let second = resolve_references_to_placeholders(
+        "TOKEN=@s:deploy.token",
+        &store,
+        &obfuscator,
+        UnresolvedReferencePolicy::FailClosed,
+    )
+    .unwrap();
+    let placeholder_v2 = second.resolved.get(&name).unwrap().clone();
+    assert_ne!(placeholder_v1, placeholder_v2);
+    let restored_v2 =
+        deobfuscate_tool_arguments(&obfuscator, &json!({ "content": second.text }), &write_cap)
+            .unwrap();
+    assert_eq!(
+        restored_v2.expose_value()["content"],
+        format!("TOKEN={value_v2}")
+    );
+
+    // Delete the secret from the vault -> FailClosed MUST return SecretNotFound and LeaveUnchanged
+    // MUST report it as unresolved instead of serving the cached placeholder.
+    assert!(store.delete(&name).unwrap());
+    assert!(matches!(
+        resolve_references_to_placeholders(
+            "TOKEN=@s:deploy.token",
+            &store,
+            &obfuscator,
+            UnresolvedReferencePolicy::FailClosed,
+        ),
+        Err(SecretsError::SecretNotFound { .. })
+    ));
+    let lenient = resolve_references_to_placeholders(
+        "TOKEN=@s:deploy.token",
+        &store,
+        &obfuscator,
+        UnresolvedReferencePolicy::LeaveUnchanged,
+    )
+    .unwrap();
+    assert_eq!(lenient.text, "TOKEN=@s:deploy.token");
+    assert_eq!(lenient.unresolved, vec![name.clone()]);
+    assert!(obfuscator.lookup_named_placeholder(&name).is_none());
+
+    // Old secret values remain protected against outbound leakage even after unbinding the name.
+    let outbound = obfuscator
+        .obfuscate_text(&format!("leak={value_v1} leak2={value_v2}"))
+        .unwrap();
+    assert!(!outbound.text.contains(value_v1));
+    assert!(!outbound.text.contains(value_v2));
+
+    drop(store);
+}
+
+#[test]
+fn stale_and_wrong_key_handles_cannot_write_rename_delete_or_rotate_after_master_key_rotation() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("secrets.db");
+    let vault_dir = dir.path().join("vault");
+    let wrong_vault = dir.path().join("wrong-vault");
+
+    let handle_a =
+        UserSecretStore::open_with_private_file_vault(&db_path, vault_dir.clone()).unwrap();
+    let handle_b =
+        UserSecretStore::open_with_private_file_vault(&db_path, vault_dir.clone()).unwrap();
+
+    let name_existing = SecretName::parse("existing.key").unwrap();
+    let name_stale = SecretName::parse("stale.write").unwrap();
+    let name_renamed = SecretName::parse("renamed.key").unwrap();
+
+    handle_a
+        .set(
+            &name_existing,
+            &SecretValue::new("ExistingSecretValue_0123456789").unwrap(),
+            None,
+        )
+        .unwrap();
+
+    // Handle A rotates the master key, updating secrets_vault_meta.key_fingerprint.
+    let report = handle_a.rotate_master_key().unwrap();
+    assert_eq!(report.resealed_rows, 1);
+
+    // Handle B still holds the pre-rotation master key in memory and MUST fail closed on set,
+    // rename, delete, and rotate_master_key instead of writing mixed-key rows or clobbering the
+    // rotated vault key.
+    assert!(matches!(
+        handle_b.set(
+            &name_stale,
+            &SecretValue::new("OpaquePayloadValue_9876543210").unwrap(),
+            None,
+        ),
+        Err(SecretsError::CryptoTampered { .. })
+    ));
+    assert!(matches!(
+        handle_b.rename(&name_existing, &name_renamed),
+        Err(SecretsError::CryptoTampered { .. })
+    ));
+    assert!(matches!(
+        handle_b.delete(&name_existing),
+        Err(SecretsError::CryptoTampered { .. })
+    ));
+    assert!(matches!(
+        handle_b.rotate_master_key(),
+        Err(SecretsError::CryptoTampered { .. })
+    ));
+
+    // A separate wrong-key handle also fails closed on writes.
+    let wrong_handle =
+        UserSecretStore::open_with_private_file_vault(&db_path, wrong_vault).unwrap();
+    assert!(matches!(
+        wrong_handle.set(
+            &name_stale,
+            &SecretValue::new("WrongKeySecret_1111222233").unwrap(),
+            None,
+        ),
+        Err(SecretsError::CryptoTampered { .. })
+    ));
+
+    // Positive control: Handle A and a freshly reopened handle with the rotated vault remain
+    // completely intact with zero mixed-key corruption.
+    assert!(!handle_a.has(&name_stale).unwrap());
+    assert_eq!(
+        handle_a
+            .get(&name_existing)
+            .unwrap()
+            .unwrap()
+            .expose_secret(),
+        "ExistingSecretValue_0123456789"
+    );
+    drop(wrong_handle);
+    drop(handle_b);
+    drop(handle_a);
+
+    let reopened = UserSecretStore::open_with_private_file_vault(&db_path, vault_dir).unwrap();
+    assert_eq!(
+        reopened
+            .get(&name_existing)
+            .unwrap()
+            .unwrap()
+            .expose_secret(),
+        "ExistingSecretValue_0123456789"
+    );
+    drop(reopened);
+}
+
+#[cfg(unix)]
+#[test]
+fn open_refuses_symlinked_ancestors_world_writable_parents_and_journal_or_fifo_sidecars() {
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        process::Command,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let vault_dir = dir.path().join("vault");
+
+    // 1. Symlinked ancestor directory fails closed without creating nested subdirectories.
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let existing_sub = outside.join("existing-sub");
+    fs::create_dir(&existing_sub).unwrap();
+    let linked_ancestor = dir.path().join("linked-ancestor");
+    symlink(&outside, &linked_ancestor).unwrap();
+
+    assert!(
+        UserSecretStore::open_with_private_file_vault(
+            linked_ancestor.join("new-sub").join("secrets.db"),
+            vault_dir.clone(),
+        )
+        .is_err()
+    );
+    assert!(!outside.join("new-sub").exists());
+
+    assert!(
+        UserSecretStore::open_with_private_file_vault(
+            linked_ancestor.join("existing-sub").join("secrets.db"),
+            vault_dir.clone(),
+        )
+        .is_err()
+    );
+    assert!(!existing_sub.join("secrets.db").exists());
+
+    // 2. World-writable non-shared parent directory fails closed.
+    let world_writable = dir.path().join("world-writable");
+    fs::create_dir(&world_writable).unwrap();
+    fs::set_permissions(&world_writable, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(
+        UserSecretStore::open_with_private_file_vault(
+            world_writable.join("secrets.db"),
+            vault_dir.clone(),
+        )
+        .is_err()
+    );
+
+    // 3. Symlinked `-journal` sidecar fails closed without modifying target permissions.
+    let sidecar_dir = dir.path().join("sidecars");
+    fs::create_dir(&sidecar_dir).unwrap();
+    let db_path = sidecar_dir.join("secrets.db");
+    let victim = dir.path().join("victim.txt");
+    fs::write(&victim, b"keep").unwrap();
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let journal_sidecar = sidecar_dir.join("secrets.db-journal");
+    symlink(&victim, &journal_sidecar).unwrap();
+    assert!(UserSecretStore::open_with_private_file_vault(&db_path, vault_dir.clone()).is_err());
+    assert_eq!(
+        fs::symlink_metadata(&victim).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    fs::remove_file(&journal_sidecar).unwrap();
+
+    // 4. FIFO and directory sidecars fail closed instead of being ignored.
+    let status = Command::new("mkfifo")
+        .arg(&journal_sidecar)
+        .status()
+        .expect("mkfifo should be available on Unix");
+    assert!(status.success());
+    assert!(UserSecretStore::open_with_private_file_vault(&db_path, vault_dir.clone()).is_err());
+    fs::remove_file(&journal_sidecar).unwrap();
+
+    let dir_wal = sidecar_dir.join("secrets.db-wal");
+    fs::create_dir(&dir_wal).unwrap();
+    assert!(UserSecretStore::open_with_private_file_vault(&db_path, vault_dir.clone()).is_err());
+    fs::remove_dir(&dir_wal).unwrap();
+
+    // 5. Positive control: clean nested private path opens and enforces 0o700 / 0o600.
+    let clean_db = dir.path().join("priv-a").join("priv-b").join("secrets.db");
+    let store = UserSecretStore::open_with_private_file_vault(&clean_db, vault_dir).unwrap();
+    assert_eq!(
+        fs::symlink_metadata(dir.path().join("priv-a"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&clean_db)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    drop(store);
+}

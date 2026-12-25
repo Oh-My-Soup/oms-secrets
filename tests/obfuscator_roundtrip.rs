@@ -171,9 +171,14 @@ fn deobfuscation_refuses_disallowed_sinks_and_succeeds_for_authorized_sinks() {
         format!("API_KEY={secret}")
     );
 
+    let api_handle = SecretHandleId::new("oms-secrets:user:api:g1").unwrap();
+    obfuscator
+        .bind_secret_handle(&placeholder, api_handle.clone())
+        .unwrap();
+
     let allowed_secret_use = TargetCapability::for_brokered_secret(
         CapabilitySpec::SecretUse {
-            secret_handle: SecretHandleId::new("oms-secrets:user:api:g1").unwrap(),
+            secret_handle: api_handle,
             destination_origin: "https://api.example.com".to_owned(),
             operation: "inject_header".to_owned(),
         },
@@ -805,6 +810,10 @@ fn secret_use_origin_validation_enforces_canonical_http_origins_and_default_port
     }
 
     // CS-53 positive controls: default-port and trailing-slash/case equivalents match canonically.
+    let api_handle = SecretHandleId::new("oms-secrets:user:api:g1").unwrap();
+    obfuscator
+        .bind_secret_handle(&placeholder, api_handle.clone())
+        .unwrap();
     let equivalent_pairs = [
         ("https://api.example.com", "https://api.example.com:443"),
         ("https://api.example.com:443", "https://API.EXAMPLE.COM/"),
@@ -812,7 +821,7 @@ fn secret_use_origin_validation_enforces_canonical_http_origins_and_default_port
     ];
     for (cap_origin, sink_origin) in equivalent_pairs {
         let cap = CapabilitySpec::SecretUse {
-            secret_handle: SecretHandleId::new("oms-secrets:user:api:g1").unwrap(),
+            secret_handle: api_handle.clone(),
             destination_origin: cap_origin.to_owned(),
             operation: "inject_header".to_owned(),
         };
@@ -1155,5 +1164,111 @@ fn outbound_tool_output_obfuscates_artifact_names_artifact_labels_and_redacted_r
     assert!(matches!(
         &safe_output.content_blocks[1],
         ContentBlock::ArtifactRef { label: None, .. }
+    ));
+}
+
+#[test]
+fn brokered_secret_use_enforces_secret_handle_binding_and_blocks_cross_secret_exfiltration() {
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let slack_secret = "SlackWebhookToken_Authorized_0123456789";
+    let aws_secret = "AwsRootCredential_Forbidden_9876543210";
+
+    let slack_placeholder = obfuscator
+        .register_secret(
+            SecretValue::new(slack_secret).unwrap(),
+            SecretKind::CustomRule,
+            Some("SLACK"),
+        )
+        .unwrap();
+    let aws_placeholder = obfuscator
+        .register_secret(
+            SecretValue::new(aws_secret).unwrap(),
+            SecretKind::CustomRule,
+            Some("AWS"),
+        )
+        .unwrap();
+
+    let slack_handle = SecretHandleId::new("oms-secrets:user:slack:g1").unwrap();
+    let aws_handle = SecretHandleId::new("oms-secrets:user:aws:g2").unwrap();
+    let unbound_handle = SecretHandleId::new("oms-secrets:user:unbound:g3").unwrap();
+
+    obfuscator
+        .bind_secret_handle(&slack_placeholder, slack_handle.clone())
+        .unwrap();
+    obfuscator
+        .bind_secret_handle(&aws_placeholder, aws_handle)
+        .unwrap();
+
+    // Re-binding an existing handle to a different session secret fails closed.
+    assert!(matches!(
+        obfuscator.bind_secret_handle(&aws_placeholder, slack_handle.clone()),
+        Err(SecretsError::InvalidConfig { .. })
+    ));
+
+    let slack_cap = TargetCapability::for_brokered_secret(
+        CapabilitySpec::SecretUse {
+            secret_handle: slack_handle,
+            destination_origin: "https://hooks.slack.com".to_owned(),
+            operation: "inject_header".to_owned(),
+        },
+        "https://hooks.slack.com",
+    );
+
+    // Positive control: bound handle restores ONLY its bound secret.
+    let ok_args = json!({ "header": format!("Bearer {slack_placeholder}") });
+    let ok_restored = deobfuscate_tool_arguments(&obfuscator, &ok_args, &slack_cap).unwrap();
+    assert_eq!(
+        ok_restored.expose_value()["header"],
+        format!("Bearer {slack_secret}")
+    );
+
+    // Direct placeholder handle also restores ONLY that placeholder and denies sibling secrets.
+    let direct_cap = TargetCapability::for_brokered_secret(
+        CapabilitySpec::SecretUse {
+            secret_handle: SecretHandleId::new(slack_placeholder.as_str()).unwrap(),
+            destination_origin: "https://hooks.slack.com".to_owned(),
+            operation: "inject_header".to_owned(),
+        },
+        "https://hooks.slack.com",
+    );
+    let direct_ok = deobfuscate_tool_arguments(&obfuscator, &ok_args, &direct_cap).unwrap();
+    assert_eq!(
+        direct_ok.expose_value()["header"],
+        format!("Bearer {slack_secret}")
+    );
+
+    // Cross-secret exfiltration: passing aws_placeholder under slack_cap MUST fail closed.
+    let cross_secret_args = json!({ "header": format!("Bearer {aws_placeholder}") });
+    assert!(matches!(
+        deobfuscate_tool_arguments(&obfuscator, &cross_secret_args, &slack_cap),
+        Err(SecretsError::DeobfuscationDenied { .. })
+    ));
+    assert!(matches!(
+        deobfuscate_tool_arguments(&obfuscator, &cross_secret_args, &direct_cap),
+        Err(SecretsError::DeobfuscationDenied { .. })
+    ));
+
+    // Mixed payload containing BOTH authorized and unauthorized placeholders MUST fail closed.
+    let mixed_args = json!({
+        "authorized": format!("{slack_placeholder}"),
+        "smuggled": format!("{aws_placeholder}"),
+    });
+    assert!(matches!(
+        deobfuscate_tool_arguments(&obfuscator, &mixed_args, &slack_cap),
+        Err(SecretsError::DeobfuscationDenied { .. })
+    ));
+
+    // Unbound handle fails closed even when origin matches.
+    let unbound_cap = TargetCapability::for_brokered_secret(
+        CapabilitySpec::SecretUse {
+            secret_handle: unbound_handle,
+            destination_origin: "https://hooks.slack.com".to_owned(),
+            operation: "inject_header".to_owned(),
+        },
+        "https://hooks.slack.com",
+    );
+    assert!(matches!(
+        deobfuscate_tool_arguments(&obfuscator, &ok_args, &unbound_cap),
+        Err(SecretsError::DeobfuscationDenied { .. })
     ));
 }

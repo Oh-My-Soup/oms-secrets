@@ -6,6 +6,7 @@ use std::{
 };
 
 use hmac::{Hmac, Mac as _};
+use oms_contracts::SecretHandleId;
 use sha2::Sha256;
 use zeroize::Zeroize as _;
 
@@ -61,6 +62,7 @@ pub(super) struct SessionSecretTable {
     digest_index: HashMap<[u8; 32], Vec<usize>>,
     placeholder_index: HashMap<SecretPlaceholder, usize>,
     name_index: BTreeMap<SecretName, usize>,
+    handle_index: HashMap<SecretHandleId, usize>,
     untrusted_count: usize,
 }
 
@@ -70,6 +72,7 @@ impl fmt::Debug for SessionSecretTable {
             .debug_struct("SessionSecretTable")
             .field("entry_count", &self.entries.len())
             .field("named_count", &self.name_index.len())
+            .field("bound_handle_count", &self.handle_index.len())
             .field("hmac_key", &"<redacted>")
             .finish_non_exhaustive()
     }
@@ -85,6 +88,7 @@ impl Drop for SessionSecretTable {
         self.digest_index.clear();
         self.placeholder_index.clear();
         self.name_index.clear();
+        self.handle_index.clear();
         self.untrusted_count = 0;
     }
 }
@@ -97,6 +101,7 @@ impl SessionSecretTable {
             digest_index: HashMap::new(),
             placeholder_index: HashMap::new(),
             name_index: BTreeMap::new(),
+            handle_index: HashMap::new(),
             untrusted_count: 0,
         }
     }
@@ -201,6 +206,54 @@ impl SessionSecretTable {
         self.entries
             .get(slot_index)
             .map(|entry| entry.placeholder.clone())
+    }
+
+    /// Remove any cached `@s:<name>` -> slot mapping after a secret is deleted from persistent
+    /// storage while preserving the underlying value in the outbound obfuscation table.
+    pub(super) fn unbind_named_secret(&mut self, name: &SecretName) {
+        let _ = self.name_index.remove(name);
+    }
+
+    /// Bind an explicit [`SecretHandleId`] to a registered session placeholder so brokered
+    /// [`oms_contracts::CapabilitySpec::SecretUse`] grants authorize ONLY that secret.
+    pub(super) fn bind_secret_handle(
+        &mut self,
+        placeholder: &SecretPlaceholder,
+        handle: SecretHandleId,
+    ) -> Result<(), SecretsError> {
+        let Some(&slot_index) = self.placeholder_index.get(placeholder) else {
+            return Err(SecretsError::InvalidConfig {
+                reason: "cannot bind secret handle to unknown session placeholder".to_owned(),
+            });
+        };
+        if let Some(&existing_slot) = self.handle_index.get(&handle) {
+            if existing_slot != slot_index {
+                return Err(SecretsError::InvalidConfig {
+                    reason: "secret handle is already bound to a different session secret"
+                        .to_owned(),
+                });
+            }
+            return Ok(());
+        }
+        self.handle_index.insert(handle, slot_index);
+        Ok(())
+    }
+
+    /// Return `true` iff `placeholder_raw` is an active session placeholder authorized by `handle`
+    /// (either matching the placeholder token directly or explicitly bound via
+    /// [`Self::bind_secret_handle`]).
+    pub(super) fn is_placeholder_authorized_for_handle(
+        &self,
+        placeholder_raw: &str,
+        handle: &SecretHandleId,
+    ) -> bool {
+        let Some(&slot_index) = self.placeholder_index.get(placeholder_raw) else {
+            return false;
+        };
+        if handle.as_str() == placeholder_raw {
+            return true;
+        }
+        self.handle_index.get(handle) == Some(&slot_index)
     }
 
     /// Check whether `raw` matches an active placeholder owned by this session table without

@@ -16,7 +16,9 @@ use std::{
     sync::{PoisonError, RwLock, RwLockReadGuard},
 };
 
-use oms_contracts::{ContentBlock, SessionId, ToolArtifact, ToolOutcome, ToolOutput};
+use oms_contracts::{
+    ContentBlock, SecretHandleId, SessionId, ToolArtifact, ToolOutcome, ToolOutput,
+};
 use serde_json::{Map, Value};
 
 pub use self::deobfuscate::{
@@ -223,6 +225,22 @@ impl SecretObfuscator {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .lookup_placeholder_by_name(name)
+    }
+
+    /// Bind an explicit [`SecretHandleId`] to an active session placeholder so brokered
+    /// [`oms_contracts::CapabilitySpec::SecretUse`] deobfuscation authorizes ONLY that secret.
+    pub fn bind_secret_handle(
+        &self,
+        placeholder: &SecretPlaceholder,
+        handle: SecretHandleId,
+    ) -> Result<(), SecretsError> {
+        let mut guard = self.table.write().unwrap_or_else(PoisonError::into_inner);
+        guard.bind_secret_handle(placeholder, handle)
+    }
+
+    pub(crate) fn unbind_named_secret(&self, name: &SecretName) {
+        let mut guard = self.table.write().unwrap_or_else(PoisonError::into_inner);
+        guard.unbind_named_secret(name);
     }
 
     /// Scan an iterator of `(name, value)` environment pairs and register matching secrets into
