@@ -34,6 +34,11 @@ pub const MAX_SESSION_SECRETS: usize = 4_096;
 /// Maximum input byte length scanned in a single obfuscation or detection call (`8 MiB`).
 pub const MAX_SCAN_INPUT_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum number of raw secret spans or replacement candidates processed in a single scan or
+/// obfuscation pass (`CS-37`). Inputs exceeding this ceiling fail closed with
+/// [`SecretsError::LimitExceeded`].
+pub const MAX_SCAN_SPANS: usize = 65_536;
+
 /// Maximum JSON recursion depth permitted while walking tool outputs or tool arguments.
 pub const MAX_JSON_WALK_DEPTH: usize = 64;
 

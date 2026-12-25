@@ -29,9 +29,11 @@ providers, transcripts, logs, shell subprocesses, or unauthorized network sinks 
   - Fails closed (`SecretsError::DeobfuscationDenied`) for `ShellExec` (`ProcessSpawn`),
     `NetworkEgress` (`NetworkConnect`), `LogOrTranscript` (`SessionRead`/`SessionAppend`/
     `ArtifactRead`), and `ReadOnlyTool` (`FsRead`/`Delegate`), as well as mixed-capability tool
-    invocations carrying `ProcessSpawn` or `NetworkConnect`.
-  - Optional top-level argument field allowlists (`allowed_argument_fields`) block placeholder
-    exfiltration into non-body fields such as file paths.
+    invocations carrying `ProcessSpawn`, `NetworkConnect`, `SessionAppend`, or `Delegate`, and
+    non-canonical `SecretUse` origins.
+  - Optional top-level argument field allowlists (`allowed_argument_fields`) require a JSON object
+    payload, pre-check all disallowed fields before restoring any allowed field, and block
+    placeholder exfiltration into non-body fields such as file paths.
   - Returns a zeroizing, `Debug`-redacted `DeobfuscatedArguments` handle.
 - **High-Precision Credential Scanners & `.oms/secrets.yml`**:
   - Linear-time Rust `regex` detectors for AWS access/secret keys, GitHub PATs (`ghp_`/`github_pat_`),

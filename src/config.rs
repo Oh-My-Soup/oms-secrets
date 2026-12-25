@@ -166,6 +166,13 @@ pub(crate) enum RuleOverrideKey<'rule> {
     },
 }
 
+#[derive(Clone)]
+struct AllowlistPattern {
+    pattern: String,
+    flags: String,
+    compiled: Regex,
+}
+
 /// Declarative allowlist suppressing false-positive matches in `.oms/secrets.yml`.
 #[derive(Clone, Default)]
 pub struct SecretAllowlist {
@@ -173,8 +180,8 @@ pub struct SecretAllowlist {
     pub values: BTreeSet<String>,
     /// Environment variable names (normalized uppercase) exempted from env scanning.
     pub env_vars: BTreeSet<String>,
-    /// Compiled regexes matching allowed dummy values.
-    patterns: Vec<(String, Regex)>,
+    /// Compiled regexes matching allowed dummy values (preserving original flags across merges).
+    patterns: Vec<AllowlistPattern>,
     /// Relative path globs (e.g. `docs/examples/**`) exempted from file scans.
     pub paths: Vec<String>,
 }
@@ -230,25 +237,47 @@ impl SecretAllowlist {
 
     /// Add a regex pattern matching allowlisted non-secret values.
     pub fn add_pattern(&mut self, pattern: &str) -> Result<(), SecretsError> {
+        let (resolved, flags, compiled) = compile_rule_regex(pattern, None)?;
+        if self
+            .patterns
+            .iter()
+            .any(|existing| existing.pattern == resolved && existing.flags == flags)
+        {
+            return Ok(());
+        }
         if self.patterns.len() >= MAX_ALLOWLIST_ENTRIES {
             return Err(SecretsError::LimitExceeded {
                 resource: "allowlist_patterns",
                 limit: MAX_ALLOWLIST_ENTRIES,
             });
         }
-        let (resolved, _, compiled) = compile_rule_regex(pattern, None)?;
-        self.patterns.push((resolved, compiled));
+        self.patterns.push(AllowlistPattern {
+            pattern: resolved,
+            flags,
+            compiled,
+        });
         Ok(())
     }
 
     /// Add a relative path glob exempted from file scans (e.g. `docs/examples/**`).
+    ///
+    /// Normalizes `\` path separators to `/`, trims leading `./`, and rejects `..` traversals and
+    /// leading `!` negation patterns fail-closed (`CS-34`).
     pub fn add_path_glob(&mut self, glob: impl Into<String>) -> Result<(), SecretsError> {
-        let normalized = glob.into().trim().to_owned();
+        let normalized = normalize_path_glob(&glob.into());
         if normalized.is_empty() || normalized.contains("..") {
             return Err(SecretsError::InvalidConfig {
                 reason: "allowlist path glob must be non-empty and must not contain `..`"
                     .to_owned(),
             });
+        }
+        if normalized.starts_with('!') {
+            return Err(SecretsError::InvalidConfig {
+                reason: "allowlist path glob must not use leading `!` negation".to_owned(),
+            });
+        }
+        if self.paths.iter().any(|existing| existing == &normalized) {
+            return Ok(());
         }
         if self.paths.len() >= MAX_ALLOWLIST_ENTRIES {
             return Err(SecretsError::LimitExceeded {
@@ -268,7 +297,7 @@ impl SecretAllowlist {
         }
         self.patterns
             .iter()
-            .any(|(_, regex)| regex.is_match(candidate))
+            .any(|entry| entry.compiled.is_match(candidate))
     }
 
     /// Returns `true` if `env_name` is explicitly exempted from environment scanning.
@@ -282,9 +311,13 @@ impl SecretAllowlist {
     pub fn is_path_allowed(&self, relative_path: &str) -> bool {
         let normalized = relative_path.replace('\\', "/");
         let trimmed = normalized.trim_start_matches("./");
-        self.paths
-            .iter()
-            .any(|pattern| glob_match(pattern, trimmed))
+        self.paths.iter().any(|pattern| {
+            let clean = normalize_path_glob(pattern);
+            !clean.is_empty()
+                && !clean.starts_with('!')
+                && !clean.contains("..")
+                && glob_match(&clean, trimmed)
+        })
     }
 
     /// Merge entries from `other` into `self`, enforcing [`MAX_ALLOWLIST_ENTRIES`].
@@ -295,14 +328,34 @@ impl SecretAllowlist {
         for env_var in &other.env_vars {
             self.add_env_var(env_var.clone())?;
         }
-        for (pattern, _) in &other.patterns {
-            self.add_pattern(pattern)?;
+        for entry in &other.patterns {
+            if self
+                .patterns
+                .iter()
+                .any(|existing| existing.pattern == entry.pattern && existing.flags == entry.flags)
+            {
+                continue;
+            }
+            if self.patterns.len() >= MAX_ALLOWLIST_ENTRIES {
+                return Err(SecretsError::LimitExceeded {
+                    resource: "allowlist_patterns",
+                    limit: MAX_ALLOWLIST_ENTRIES,
+                });
+            }
+            self.patterns.push(entry.clone());
         }
         for path_glob in &other.paths {
             self.add_path_glob(path_glob.clone())?;
         }
         Ok(())
     }
+}
+
+fn normalize_path_glob(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_owned()
 }
 
 /// Trust level controlling how a project-local `.oms/secrets.yml` may merge with global policy.
@@ -376,6 +429,7 @@ impl SecretsConfig {
     ) -> Result<Option<Self>, SecretsError> {
         let bounded = match root.read_file_bounded(relative_path, MAX_CONFIG_FILE_BYTES) {
             Ok(read) => read,
+            Err(FsSafeError::NotFound { .. }) => return Ok(None),
             Err(FsSafeError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
@@ -423,26 +477,50 @@ impl SecretsConfig {
             }
         }
 
-        // Merge rules: project entries with matching content override global entries.
+        // Merge rules according to trust level:
+        // - `Trusted`: project rules with matching override keys replace global rules.
+        // - `UntrustedFailClosed`: preserve every global rule unmodified and only append
+        //   non-overriding project rules so hostile repos cannot downgrade global rules.
         let mut combined_rules =
             Vec::with_capacity(merged.rules.len().saturating_add(project.rules.len()));
-        for global_rule in &merged.rules {
-            let overridden = project
-                .rules
-                .iter()
-                .any(|project_rule| project_rule.override_key() == global_rule.override_key());
-            if !overridden {
-                combined_rules.push(global_rule.clone());
+        match trust {
+            ProjectConfigTrust::Trusted => {
+                for global_rule in &merged.rules {
+                    let overridden = project.rules.iter().any(|project_rule| {
+                        project_rule.override_key() == global_rule.override_key()
+                    });
+                    if !overridden {
+                        combined_rules.push(global_rule.clone());
+                    }
+                }
+                for project_rule in &project.rules {
+                    if combined_rules.len() >= MAX_CONFIG_RULES {
+                        return Err(SecretsError::LimitExceeded {
+                            resource: "secrets_config_rules",
+                            limit: MAX_CONFIG_RULES,
+                        });
+                    }
+                    combined_rules.push(project_rule.clone());
+                }
             }
-        }
-        for project_rule in &project.rules {
-            if combined_rules.len() >= MAX_CONFIG_RULES {
-                return Err(SecretsError::LimitExceeded {
-                    resource: "secrets_config_rules",
-                    limit: MAX_CONFIG_RULES,
-                });
+            ProjectConfigTrust::UntrustedFailClosed => {
+                combined_rules.extend(merged.rules.iter().cloned());
+                for project_rule in &project.rules {
+                    let overrides_global = merged.rules.iter().any(|global_rule| {
+                        global_rule.override_key() == project_rule.override_key()
+                    });
+                    if overrides_global {
+                        continue;
+                    }
+                    if combined_rules.len() >= MAX_CONFIG_RULES {
+                        return Err(SecretsError::LimitExceeded {
+                            resource: "secrets_config_rules",
+                            limit: MAX_CONFIG_RULES,
+                        });
+                    }
+                    combined_rules.push(project_rule.clone());
+                }
             }
-            combined_rules.push(project_rule.clone());
         }
         merged.rules = combined_rules;
         Ok(merged)
@@ -705,7 +783,6 @@ pub(crate) fn compile_rule_regex(
         });
     }
 
-    let mut combined_flags = String::new();
     let mut case_insensitive = false;
     let mut multi_line = false;
     let mut dot_matches_new_line = false;
@@ -714,30 +791,10 @@ pub(crate) fn compile_rule_regex(
     for flag_source in [literal_flags.unwrap_or(""), explicit_flags.unwrap_or("")] {
         for flag in flag_source.chars() {
             match flag {
-                'i' => {
-                    case_insensitive = true;
-                    if !combined_flags.contains('i') {
-                        combined_flags.push('i');
-                    }
-                }
-                'm' => {
-                    multi_line = true;
-                    if !combined_flags.contains('m') {
-                        combined_flags.push('m');
-                    }
-                }
-                's' => {
-                    dot_matches_new_line = true;
-                    if !combined_flags.contains('s') {
-                        combined_flags.push('s');
-                    }
-                }
-                'x' => {
-                    ignore_whitespace = true;
-                    if !combined_flags.contains('x') {
-                        combined_flags.push('x');
-                    }
-                }
+                'i' => case_insensitive = true,
+                'm' => multi_line = true,
+                's' => dot_matches_new_line = true,
+                'x' => ignore_whitespace = true,
                 // `g` and `u` are inherent in Rust's global UTF-8 `regex` engine.
                 'g' | 'u' | ' ' => {}
                 other => {
@@ -747,6 +804,20 @@ pub(crate) fn compile_rule_regex(
                 }
             }
         }
+    }
+
+    let mut combined_flags = String::new();
+    if case_insensitive {
+        combined_flags.push('i');
+    }
+    if multi_line {
+        combined_flags.push('m');
+    }
+    if dot_matches_new_line {
+        combined_flags.push('s');
+    }
+    if ignore_whitespace {
+        combined_flags.push('x');
     }
 
     let compiled = RegexBuilder::new(&pattern)

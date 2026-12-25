@@ -9,6 +9,7 @@
 use std::{fmt, mem, sync::OnceLock};
 
 use oms_contracts::{CapabilitySpec, ToolInvocation};
+use oms_security_runtime::parse_canonical_origin;
 use regex::Regex;
 use serde_json::{Map, Value};
 use zeroize::Zeroize as _;
@@ -77,8 +78,8 @@ impl TargetCapability {
     /// Derive a [`TargetCapability`] directly from a single [`CapabilitySpec`].
     ///
     /// - `FsWrite` maps to [`DeobfuscationSink::FileWriteEdit`] (authorized).
-    /// - `SecretUse` maps to [`DeobfuscationSink::BrokeredSecretTool`] (authorized when origin and
-    ///   operation are non-empty).
+    /// - `SecretUse` maps to [`DeobfuscationSink::BrokeredSecretTool`] (authorized when origin is
+    ///   a valid canonical HTTP(S) origin and operation is non-empty).
     /// - All other capabilities (`ProcessSpawn`, `NetworkConnect`, `FsRead`, `SessionRead`,
     ///   `SessionAppend`, `ArtifactRead`, `Delegate`) map to denied sinks and fail closed!
     #[must_use]
@@ -151,9 +152,10 @@ impl TargetCapability {
 
     /// Authorize a [`ToolInvocation`] for `sink` by inspecting all of its `granted_capabilities`.
     ///
-    /// Fails closed if the invocation carries ANY disallowed egress capability
-    /// (`ProcessSpawn` or `NetworkConnect`), preventing mixed-capability tools from leaking
-    /// deobfuscated secrets into shell commands or raw sockets.
+    /// Fails closed if the invocation carries ANY disallowed egress, persistence, or delegation
+    /// capability (`ProcessSpawn`, `NetworkConnect`, `SessionAppend`, or `Delegate`), preventing
+    /// mixed-capability tools from leaking deobfuscated secrets into shell commands, raw sockets,
+    /// session transcripts, or delegated child invocations.
     pub fn authorize_invocation(
         invocation: &ToolInvocation,
         sink: &DeobfuscationSink,
@@ -174,13 +176,26 @@ impl TargetCapability {
                             .to_owned(),
                     });
                 }
+                CapabilitySpec::SessionAppend { .. } => {
+                    return Err(SecretsError::DeobfuscationDenied {
+                        sink: sink.label().to_owned(),
+                        reason: "tool invocation holds session_append capability; refusing secret restoration"
+                            .to_owned(),
+                    });
+                }
+                CapabilitySpec::Delegate { .. } => {
+                    return Err(SecretsError::DeobfuscationDenied {
+                        sink: sink.label().to_owned(),
+                        reason:
+                            "tool invocation holds delegate capability; refusing secret restoration"
+                                .to_owned(),
+                    });
+                }
                 CapabilitySpec::FsRead { .. }
                 | CapabilitySpec::FsWrite { .. }
                 | CapabilitySpec::SecretUse { .. }
                 | CapabilitySpec::SessionRead { .. }
-                | CapabilitySpec::SessionAppend { .. }
-                | CapabilitySpec::ArtifactRead { .. }
-                | CapabilitySpec::Delegate { .. } => {}
+                | CapabilitySpec::ArtifactRead { .. } => {}
             }
         }
 
@@ -200,7 +215,7 @@ impl TargetCapability {
                 Ok(target)
             }
             DeobfuscationSink::BrokeredSecretTool { destination_origin } => {
-                let expected = normalize_origin(destination_origin);
+                let expected = canonicalize_origin(destination_origin, sink.label())?;
                 let matching = invocation
                     .granted_capabilities
                     .iter()
@@ -210,9 +225,9 @@ impl TargetCapability {
                             operation,
                             ..
                         } => {
-                            !expected.is_empty()
-                                && !operation.trim().is_empty()
-                                && normalize_origin(cap_origin) == expected
+                            !operation.trim().is_empty()
+                                && parse_canonical_origin(cap_origin)
+                                    .is_ok_and(|granted| granted == expected)
                         }
                         CapabilitySpec::FsRead { .. }
                         | CapabilitySpec::FsWrite { .. }
@@ -256,14 +271,8 @@ impl TargetCapability {
                     ..
                 },
             ) => {
-                let expected = normalize_origin(destination_origin);
-                let granted = normalize_origin(cap_origin);
-                if expected.is_empty() || granted.is_empty() {
-                    return Err(SecretsError::DeobfuscationDenied {
-                        sink: self.sink.label().to_owned(),
-                        reason: "secret_use destination_origin must not be empty".to_owned(),
-                    });
-                }
+                let expected = canonicalize_origin(destination_origin, self.sink.label())?;
+                let granted = canonicalize_origin(cap_origin, self.sink.label())?;
                 if operation.trim().is_empty() {
                     return Err(SecretsError::DeobfuscationDenied {
                         sink: self.sink.label().to_owned(),
@@ -410,6 +419,58 @@ pub(crate) fn zeroize_json_value(value: &mut Value) {
     }
 }
 
+/// RAII guard for a partially built [`Map`] whose string values are recursively zeroized if
+/// dropped before [`Self::into_value`] (e.g. on error mid-restoration, `R19`).
+struct ZeroizingJsonMap(Map<String, Value>);
+
+impl ZeroizingJsonMap {
+    fn with_capacity(capacity: usize) -> Self {
+        Self(Map::with_capacity(capacity))
+    }
+
+    fn insert(&mut self, key: String, value: Value) {
+        self.0.insert(key, value);
+    }
+
+    fn into_value(mut self) -> Value {
+        Value::Object(mem::take(&mut self.0))
+    }
+}
+
+impl Drop for ZeroizingJsonMap {
+    fn drop(&mut self) {
+        for field_val in self.0.values_mut() {
+            zeroize_json_value(field_val);
+        }
+    }
+}
+
+/// RAII guard for a partially built JSON array whose string values are recursively zeroized if
+/// dropped before [`Self::into_value`] (`R19`).
+struct ZeroizingJsonVec(Vec<Value>);
+
+impl ZeroizingJsonVec {
+    fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    fn push(&mut self, value: Value) {
+        self.0.push(value);
+    }
+
+    fn into_value(mut self) -> Value {
+        Value::Array(mem::take(&mut self.0))
+    }
+}
+
+impl Drop for ZeroizingJsonVec {
+    fn drop(&mut self) {
+        for item in &mut self.0 {
+            zeroize_json_value(item);
+        }
+    }
+}
+
 /// Losslessly restore `OMS_SECRET_<KIND>_<16hex>` placeholders inside `json_value` ONLY when
 /// `target_cap` explicitly authorizes secret restoration.
 ///
@@ -427,9 +488,33 @@ pub fn deobfuscate_tool_arguments(
     let mut restored_count = 0_usize;
     let mut unknown_placeholders = Vec::new();
 
-    let restored = match (json_value, &target_cap.allowed_argument_fields) {
-        (Value::Object(map), Some(allowed_fields)) => {
-            let mut out = Map::with_capacity(map.len());
+    let restored = match &target_cap.allowed_argument_fields {
+        Some(allowed_fields) => {
+            let Value::Object(map) = json_value else {
+                return Err(SecretsError::DeobfuscationDenied {
+                    sink: target_cap.sink.label().to_owned(),
+                    reason: "allowed_argument_fields requires a JSON object argument payload"
+                        .to_owned(),
+                });
+            };
+
+            // Pre-check EVERY disallowed field before restoring ANY allowed field so a denied call
+            // never materializes raw secret bytes in memory (`CS-34`, `R19`).
+            for (key, field_val) in map {
+                let field_allowed = allowed_fields.iter().any(|allowed| allowed == key);
+                if !field_allowed
+                    && contains_session_placeholder_in_json(obfuscator, field_val, regex, 1)?
+                {
+                    return Err(SecretsError::DeobfuscationDenied {
+                        sink: target_cap.sink.label().to_owned(),
+                        reason: format!(
+                            "secret placeholder is not permitted in argument field `{key}`"
+                        ),
+                    });
+                }
+            }
+
+            let mut out = ZeroizingJsonMap::with_capacity(map.len());
             for (key, field_val) in map {
                 let field_allowed = allowed_fields.iter().any(|allowed| allowed == key);
                 if field_allowed {
@@ -443,20 +528,12 @@ pub fn deobfuscate_tool_arguments(
                     )?;
                     out.insert(key.clone(), mapped);
                 } else {
-                    if contains_session_placeholder_in_json(obfuscator, field_val, regex, 1)? {
-                        return Err(SecretsError::DeobfuscationDenied {
-                            sink: target_cap.sink.label().to_owned(),
-                            reason: format!(
-                                "secret placeholder is not permitted in argument field `{key}`"
-                            ),
-                        });
-                    }
                     out.insert(key.clone(), field_val.clone());
                 }
             }
-            Value::Object(out)
+            out.into_value()
         }
-        _ => walk_deobfuscate(
+        None => walk_deobfuscate(
             obfuscator,
             json_value,
             regex,
@@ -499,7 +576,7 @@ fn walk_deobfuscate(
             Ok(Value::String(replaced))
         }
         Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
+            let mut out = ZeroizingJsonVec::with_capacity(items.len());
             let next_depth = depth.saturating_add(1);
             for item in items {
                 out.push(walk_deobfuscate(
@@ -511,10 +588,10 @@ fn walk_deobfuscate(
                     unknown_placeholders,
                 )?);
             }
-            Ok(Value::Array(out))
+            Ok(out.into_value())
         }
         Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
+            let mut out = ZeroizingJsonMap::with_capacity(map.len());
             let next_depth = depth.saturating_add(1);
             for (key, field_val) in map {
                 out.insert(
@@ -529,7 +606,7 @@ fn walk_deobfuscate(
                     )?,
                 );
             }
-            Ok(Value::Object(out))
+            Ok(out.into_value())
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => Ok(value.clone()),
     }
@@ -644,6 +721,36 @@ pub(super) fn placeholder_token_regex() -> Result<&'static Regex, SecretsError> 
     }
 }
 
-fn normalize_origin(raw: &str) -> String {
-    raw.trim().trim_end_matches('/').to_ascii_lowercase()
+fn canonicalize_origin(raw: &str, sink_label: &str) -> Result<String, SecretsError> {
+    parse_canonical_origin(raw).map_err(|_| SecretsError::DeobfuscationDenied {
+        sink: sink_label.to_owned(),
+        reason: "secret_use destination_origin must be a valid canonical http(s) origin".to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn zeroize_json_value_wipes_nested_strings_in_objects_and_arrays() {
+        let mut payload = json!({
+            "secret": "SensitiveToken_0123456789",
+            "nested": ["InnerSecret_9876543210", { "deep": "DeepSecret_abcdef" }],
+            "count": 42,
+            "flag": true,
+            "empty": null,
+        });
+
+        zeroize_json_value(&mut payload);
+
+        assert_eq!(payload["secret"], "");
+        assert_eq!(payload["nested"][0], "");
+        assert_eq!(payload["nested"][1]["deep"], "");
+        assert_eq!(payload["count"], 42);
+        assert_eq!(payload["flag"], true);
+        assert!(payload["empty"].is_null());
+    }
 }

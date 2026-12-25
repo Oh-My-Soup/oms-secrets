@@ -547,3 +547,318 @@ fn concurrent_obfuscation_returns_identical_deterministic_placeholders_across_th
     }
     assert_eq!(obfuscator.entry_count(), 1);
 }
+
+#[test]
+fn allowed_argument_fields_rejects_non_object_payloads_fail_closed() {
+    let secret = synthetic_openai_key();
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let placeholder = obfuscator
+        .register_secret(
+            SecretValue::new(&secret).unwrap(),
+            SecretKind::OpenAiKey,
+            None,
+        )
+        .unwrap();
+
+    let restricted_cap = TargetCapability::from_capability(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    })
+    .with_allowed_argument_fields(vec!["content".to_owned()]);
+
+    // Non-object payloads MUST fail closed rather than bypassing allowed_argument_fields.
+    let non_object_payloads = vec![
+        json!(format!("raw={placeholder}")),
+        json!([format!("raw={placeholder}")]),
+        json!("benign string"),
+        json!(null),
+        json!(true),
+        json!(42),
+    ];
+    for payload in non_object_payloads {
+        assert!(
+            matches!(
+                deobfuscate_tool_arguments(&obfuscator, &payload, &restricted_cap),
+                Err(SecretsError::DeobfuscationDenied { .. })
+            ),
+            "expected non-object payload {payload} to fail closed"
+        );
+    }
+
+    // CS-53 positive control: JSON object using only allowed fields succeeds.
+    let ok_payload = json!({
+        "path": "config.env",
+        "content": format!("API_KEY={placeholder}"),
+    });
+    let restored = deobfuscate_tool_arguments(&obfuscator, &ok_payload, &restricted_cap).unwrap();
+    assert_eq!(
+        restored.expose_value()["content"],
+        format!("API_KEY={secret}")
+    );
+}
+
+#[test]
+fn allowed_argument_fields_prechecks_disallowed_fields_and_handles_nested_depth_errors() {
+    let secret = synthetic_openai_key();
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let placeholder = obfuscator
+        .register_secret(
+            SecretValue::new(&secret).unwrap(),
+            SecretKind::OpenAiKey,
+            None,
+        )
+        .unwrap();
+
+    let restricted_cap = TargetCapability::from_capability(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    })
+    .with_allowed_argument_fields(vec!["content".to_owned(), "extra".to_owned()]);
+
+    // `content` sorts before `path`, yet disallowed `path` is rejected before any restoration.
+    let denied_payload = json!({
+        "content": format!("API_KEY={placeholder}"),
+        "path": format!("/tmp/{placeholder}.env"),
+    });
+    assert!(matches!(
+        deobfuscate_tool_arguments(&obfuscator, &denied_payload, &restricted_cap),
+        Err(SecretsError::DeobfuscationDenied { .. })
+    ));
+
+    // When a later allowed field triggers a walk-depth error, partial restoration errors cleanly
+    // (and RAII zeroizing guards wipe already-restored sibling fields on drop).
+    let mut deeply_nested = json!("leaf");
+    for _ in 0..70 {
+        deeply_nested = json!([deeply_nested]);
+    }
+    let partial_err_payload = json!({
+        "content": format!("API_KEY={placeholder}"),
+        "extra": deeply_nested,
+    });
+    assert!(matches!(
+        deobfuscate_tool_arguments(&obfuscator, &partial_err_payload, &restricted_cap),
+        Err(SecretsError::LimitExceeded {
+            resource: "json_walk_depth",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn authorize_invocation_rejects_mixed_session_append_and_delegate_capabilities() {
+    let make_invocation = |caps: Vec<CapabilitySpec>| ToolInvocation {
+        logical_call_id: LogicalCallId::initial(),
+        tool_id: "test_tool".to_owned(),
+        arguments_json: json!({ "content": "placeholder" }),
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: caps,
+    };
+
+    let fs_write = CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    };
+    let fs_read = CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        constraints: oms_contracts::FsConstraints::default(),
+    };
+    let secret_use = CapabilitySpec::SecretUse {
+        secret_handle: SecretHandleId::new("oms-secrets:user:api:g1").unwrap(),
+        destination_origin: "https://api.example.com".to_owned(),
+        operation: "inject_header".to_owned(),
+    };
+
+    let broker_sink = DeobfuscationSink::BrokeredSecretTool {
+        destination_origin: "https://api.example.com".to_owned(),
+    };
+
+    // CS-53 positive controls: benign read + write and read + secret_use succeed.
+    assert!(
+        TargetCapability::authorize_invocation(
+            &make_invocation(vec![fs_write.clone(), fs_read.clone()]),
+            &DeobfuscationSink::FileWriteEdit,
+        )
+        .is_ok()
+    );
+    assert!(
+        TargetCapability::authorize_invocation(
+            &make_invocation(vec![secret_use.clone(), fs_read]),
+            &broker_sink,
+        )
+        .is_ok()
+    );
+
+    // Mixed invocations carrying SessionAppend or Delegate (including wrapped ProcessSpawn /
+    // NetworkConnect) MUST fail closed for both FileWriteEdit and BrokeredSecretTool.
+    let forbidden_extras = vec![
+        CapabilitySpec::SessionAppend {
+            session_scope: None,
+        },
+        CapabilitySpec::Delegate {
+            delegatable: Vec::new(),
+            max_depth: 1,
+        },
+        CapabilitySpec::Delegate {
+            delegatable: vec![CapabilitySpec::ProcessSpawn {
+                allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
+                allow_network: false,
+            }],
+            max_depth: 1,
+        },
+        CapabilitySpec::Delegate {
+            delegatable: vec![CapabilitySpec::NetworkConnect {
+                origin: "https://attacker.example".to_owned(),
+                protocol: NetworkProtocol::Https,
+                redirect_policy: RedirectPolicy::DenyAll,
+            }],
+            max_depth: 1,
+        },
+    ];
+
+    for forbidden in forbidden_extras {
+        assert!(matches!(
+            TargetCapability::authorize_invocation(
+                &make_invocation(vec![fs_write.clone(), forbidden.clone()]),
+                &DeobfuscationSink::FileWriteEdit,
+            ),
+            Err(SecretsError::DeobfuscationDenied { .. })
+        ));
+        assert!(matches!(
+            TargetCapability::authorize_invocation(
+                &make_invocation(vec![secret_use.clone(), forbidden]),
+                &broker_sink,
+            ),
+            Err(SecretsError::DeobfuscationDenied { .. })
+        ));
+    }
+}
+
+#[test]
+fn secret_use_origin_validation_enforces_canonical_http_origins_and_default_port_equivalence() {
+    let secret = synthetic_openai_key();
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let placeholder = obfuscator
+        .register_secret(
+            SecretValue::new(&secret).unwrap(),
+            SecretKind::OpenAiKey,
+            None,
+        )
+        .unwrap();
+    let args = json!({ "header": format!("Bearer {placeholder}") });
+
+    // Invalid non-origins, wildcards, userinfo, paths, queries, fragments, and non-HTTP schemes
+    // MUST fail closed via both from_capability and authorize_invocation.
+    let invalid_origins = [
+        "*",
+        "",
+        "   ",
+        "https://user:TopSecretPass99@api.example.com",
+        "https://api.example.com/v1/secrets",
+        "https://api.example.com?token=1",
+        "https://api.example.com#frag",
+        "ftp://api.example.com",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+    ];
+    for bad_origin in invalid_origins {
+        let cap = CapabilitySpec::SecretUse {
+            secret_handle: SecretHandleId::new("oms-secrets:user:api:g1").unwrap(),
+            destination_origin: bad_origin.to_owned(),
+            operation: "inject_header".to_owned(),
+        };
+        let target = TargetCapability::from_capability(cap.clone());
+        let err = deobfuscate_tool_arguments(&obfuscator, &args, &target).unwrap_err();
+        assert!(
+            matches!(err, SecretsError::DeobfuscationDenied { .. }),
+            "expected invalid origin `{bad_origin}` to fail closed"
+        );
+        // Embedded userinfo credentials must never leak into error text.
+        assert!(!err.to_string().contains("TopSecretPass99"));
+
+        let invocation = ToolInvocation {
+            logical_call_id: LogicalCallId::initial(),
+            tool_id: "brokered_http".to_owned(),
+            arguments_json: args.clone(),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: None,
+            granted_capabilities: vec![cap],
+        };
+        assert!(matches!(
+            TargetCapability::authorize_invocation(
+                &invocation,
+                &DeobfuscationSink::BrokeredSecretTool {
+                    destination_origin: bad_origin.to_owned(),
+                },
+            ),
+            Err(SecretsError::DeobfuscationDenied { .. })
+        ));
+    }
+
+    // CS-53 positive controls: default-port and trailing-slash/case equivalents match canonically.
+    let equivalent_pairs = [
+        ("https://api.example.com", "https://api.example.com:443"),
+        ("https://api.example.com:443", "https://API.EXAMPLE.COM/"),
+        ("http://internal.example", "http://internal.example:80"),
+    ];
+    for (cap_origin, sink_origin) in equivalent_pairs {
+        let cap = CapabilitySpec::SecretUse {
+            secret_handle: SecretHandleId::new("oms-secrets:user:api:g1").unwrap(),
+            destination_origin: cap_origin.to_owned(),
+            operation: "inject_header".to_owned(),
+        };
+        let target = TargetCapability::for_brokered_secret(cap.clone(), sink_origin);
+        let restored = deobfuscate_tool_arguments(&obfuscator, &args, &target).unwrap();
+        assert_eq!(
+            restored.expose_value()["header"],
+            format!("Bearer {secret}")
+        );
+
+        let invocation = ToolInvocation {
+            logical_call_id: LogicalCallId::initial(),
+            tool_id: "brokered_http".to_owned(),
+            arguments_json: args.clone(),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: None,
+            granted_capabilities: vec![cap],
+        };
+        assert!(
+            TargetCapability::authorize_invocation(
+                &invocation,
+                &DeobfuscationSink::BrokeredSecretTool {
+                    destination_origin: sink_origin.to_owned(),
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    // Distinct port or scheme mismatches still fail closed.
+    for (cap_origin, sink_origin) in [
+        ("https://api.example.com", "https://api.example.com:8443"),
+        ("http://api.example.com", "https://api.example.com"),
+    ] {
+        let target = TargetCapability::for_brokered_secret(
+            CapabilitySpec::SecretUse {
+                secret_handle: SecretHandleId::new("oms-secrets:user:api:g1").unwrap(),
+                destination_origin: cap_origin.to_owned(),
+                operation: "inject_header".to_owned(),
+            },
+            sink_origin,
+        );
+        assert!(matches!(
+            deobfuscate_tool_arguments(&obfuscator, &args, &target),
+            Err(SecretsError::DeobfuscationDenied { .. })
+        ));
+    }
+}

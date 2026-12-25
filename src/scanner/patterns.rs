@@ -213,7 +213,7 @@ const BUILTIN_SPECS: &[PatternSpec] = &[
         name: "connection_url_password",
         kind: SecretKind::UrlPassword,
         priority: 3,
-        pattern: r"(?i)[a-z][a-z0-9+.-]*://[^/:@?#\s]+:([^/?#\s]{8,})@",
+        pattern: r"(?i)[a-z][a-z0-9+.-]*://[^/:@?#\s'\x22,}\])>;]+:([^/@?#\s'\x22,}\])>;]{8,})@",
         capture_group: Some(1),
         require_token_boundaries: false,
         literal_prefixes: &["://"],

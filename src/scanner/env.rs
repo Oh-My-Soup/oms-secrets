@@ -3,6 +3,9 @@
 
 use std::{collections::BTreeSet, fmt};
 
+use sha2::{Digest as _, Sha256};
+use zeroize::Zeroize as _;
+
 use crate::{
     config::SecretAllowlist,
     error::SecretsError,
@@ -29,8 +32,8 @@ const SECRET_ENV_NAME_KEYWORDS: &[&str] = &[
     "OAUTH",
 ];
 
-/// Standard non-secret system/tooling environment variables excluded from generic high-entropy
-/// value detection to avoid false positives.
+/// Standard non-secret system/tooling environment variables excluded from name-based and generic
+/// high-entropy value detection to avoid false positives.
 const NON_SECRET_SYSTEM_ENV_VARS: &[&str] = &[
     "PATH",
     "HOME",
@@ -134,7 +137,7 @@ where
 {
     let patterns = builtin_patterns()?;
     let mut candidates = Vec::new();
-    let mut seen_values: BTreeSet<String> = BTreeSet::new();
+    let mut seen_digests: BTreeSet<[u8; 32]> = BTreeSet::new();
 
     for (scanned, (raw_name, raw_value)) in env_vars.into_iter().enumerate() {
         if scanned >= MAX_ENV_VARS_SCANNED {
@@ -178,37 +181,41 @@ where
                 matched_by_pattern = true;
                 push_candidate(
                     &mut candidates,
-                    &mut seen_values,
+                    &mut seen_digests,
                     name,
                     pattern.kind,
                     secret_str,
                 );
                 if pattern.kind == SecretKind::UrlPassword {
-                    if let Some(decoded) = percent_decode_utf8(secret_str) {
+                    if let Some(mut decoded) = percent_decode_utf8(secret_str) {
                         if decoded != secret_str
                             && decoded.len() >= MIN_OBFUSCATE_SECRET_LEN
                             && !allowlist.is_value_allowed(&decoded)
                         {
                             push_candidate(
                                 &mut candidates,
-                                &mut seen_values,
+                                &mut seen_digests,
                                 name,
                                 SecretKind::UrlPassword,
                                 &decoded,
                             );
                         }
+                        decoded.zeroize();
                     }
                 }
             }
         }
 
-        // Pass 2: Secret-named environment variables.
-        if !allowlist.is_value_allowed(value) && env_name_indicates_secret(name) {
+        // Pass 2: Secret-named environment variables (excluding known non-secret system vars).
+        if !is_system_env_var(name)
+            && !allowlist.is_value_allowed(value)
+            && env_name_indicates_secret(name)
+        {
             // Avoid double-registering the entire URL when we already extracted its password.
             if !(matched_by_pattern && value.contains("://")) {
                 push_candidate(
                     &mut candidates,
-                    &mut seen_values,
+                    &mut seen_digests,
                     name,
                     SecretKind::EnvVar,
                     value,
@@ -226,7 +233,7 @@ where
         {
             push_candidate(
                 &mut candidates,
-                &mut seen_values,
+                &mut seen_digests,
                 name,
                 SecretKind::HighEntropy,
                 value,
@@ -239,18 +246,19 @@ where
 
 fn push_candidate(
     candidates: &mut Vec<EnvSecretCandidate>,
-    seen_values: &mut BTreeSet<String>,
+    seen_digests: &mut BTreeSet<[u8; 32]>,
     env_var: &str,
     kind: SecretKind,
     raw_secret: &str,
 ) {
-    if seen_values.contains(raw_secret) {
+    let digest: [u8; 32] = Sha256::digest(raw_secret.as_bytes()).into();
+    if seen_digests.contains(&digest) {
         return;
     }
     let Ok(secret_value) = SecretValue::new(raw_secret) else {
         return;
     };
-    seen_values.insert(raw_secret.to_owned());
+    seen_digests.insert(digest);
     candidates.push(EnvSecretCandidate {
         env_var: env_var.to_owned(),
         kind,

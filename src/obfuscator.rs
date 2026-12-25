@@ -9,6 +9,7 @@ mod deobfuscate;
 mod table;
 
 use std::{
+    collections::{BTreeMap, HashSet},
     fmt,
     sync::{PoisonError, RwLock},
 };
@@ -34,8 +35,8 @@ use crate::{
         env::{collect_env_secrets_from, collect_process_env_secrets},
     },
     types::{
-        MAX_JSON_WALK_DEPTH, MAX_SCAN_INPUT_BYTES, MIN_OBFUSCATE_SECRET_LEN, SecretKind,
-        SecretName, SecretPlaceholder, SecretValue, SecretsMode, SessionHmacKey,
+        MAX_JSON_WALK_DEPTH, MAX_SCAN_INPUT_BYTES, MAX_SCAN_SPANS, MIN_OBFUSCATE_SECRET_LEN,
+        SecretKind, SecretName, SecretPlaceholder, SecretValue, SecretsMode, SessionHmacKey,
     },
 };
 
@@ -275,7 +276,7 @@ impl SecretObfuscator {
                 &self.config,
                 &existing_placeholder_ranges,
                 &mut actions,
-            );
+            )?;
         }
 
         // 2. Registered session secrets (priority 1, longest first).
@@ -300,12 +301,17 @@ impl SecretObfuscator {
                     let start = offset.saturating_add(rel);
                     let end = start.saturating_add(needle.len());
                     if !blocked_by_existing_placeholder(start, end, &existing_placeholder_ranges) {
-                        actions.push(ReplacementCandidate {
-                            start,
-                            end,
-                            priority: 1,
-                            effect: CandidateEffect::ExistingPlaceholder(entry.placeholder.clone()),
-                        });
+                        push_replacement_candidate(
+                            &mut actions,
+                            ReplacementCandidate {
+                                start,
+                                end,
+                                priority: 1,
+                                effect: CandidateEffect::ExistingPlaceholder(
+                                    entry.placeholder.clone(),
+                                ),
+                            },
+                        )?;
                     }
                     offset = end;
                 }
@@ -333,15 +339,18 @@ impl SecretObfuscator {
                 if overlaps_any(span.start, span.end, &existing_placeholder_ranges) {
                     continue;
                 }
-                actions.push(ReplacementCandidate {
-                    start: span.start,
-                    end: span.end,
-                    priority: span.priority.saturating_add(2),
-                    effect: CandidateEffect::MintReversible {
-                        kind: span.kind,
-                        friendly_name: span.friendly_name,
+                push_replacement_candidate(
+                    &mut actions,
+                    ReplacementCandidate {
+                        start: span.start,
+                        end: span.end,
+                        priority: span.priority.saturating_add(2),
+                        effect: CandidateEffect::MintReversible {
+                            kind: span.kind,
+                            friendly_name: span.friendly_name,
+                        },
                     },
-                });
+                )?;
             }
         }
 
@@ -356,6 +365,7 @@ impl SecretObfuscator {
         let resolved = resolve_candidate_overlaps(actions);
         let mut out = String::with_capacity(text.len());
         let mut placeholders_used: Vec<SecretPlaceholder> = Vec::new();
+        let mut seen_placeholders: HashSet<SecretPlaceholder> = HashSet::new();
         let mut replacements_made = 0_usize;
         let mut cursor = 0_usize;
 
@@ -370,7 +380,7 @@ impl SecretObfuscator {
                 }
                 CandidateEffect::ExistingPlaceholder(placeholder) => {
                     out.push_str(placeholder.as_str());
-                    if !placeholders_used.contains(&placeholder) {
+                    if seen_placeholders.insert(placeholder.clone()) {
                         placeholders_used.push(placeholder);
                     }
                     replacements_made = replacements_made.saturating_add(1);
@@ -395,7 +405,7 @@ impl SecretObfuscator {
                         )?
                     };
                     out.push_str(placeholder.as_str());
-                    if !placeholders_used.contains(&placeholder) {
+                    if seen_placeholders.insert(placeholder.clone()) {
                         placeholders_used.push(placeholder);
                     }
                     replacements_made = replacements_made.saturating_add(1);
@@ -544,12 +554,17 @@ impl SecretObfuscator {
                     let start = offset.saturating_add(rel);
                     let end = start.saturating_add(needle.len());
                     if !blocked_by_existing_placeholder(start, end, &existing_placeholder_ranges) {
-                        actions.push(ReplacementCandidate {
-                            start,
-                            end,
-                            priority: 1,
-                            effect: CandidateEffect::ExistingPlaceholder(entry.placeholder.clone()),
-                        });
+                        push_replacement_candidate(
+                            &mut actions,
+                            ReplacementCandidate {
+                                start,
+                                end,
+                                priority: 1,
+                                effect: CandidateEffect::ExistingPlaceholder(
+                                    entry.placeholder.clone(),
+                                ),
+                            },
+                        )?;
                     }
                     offset = end;
                 }
@@ -566,6 +581,7 @@ impl SecretObfuscator {
         let resolved = resolve_candidate_overlaps(actions);
         let mut out = String::with_capacity(text.len());
         let mut placeholders_used = Vec::new();
+        let mut seen_placeholders: HashSet<SecretPlaceholder> = HashSet::new();
         let mut replacements_made = 0_usize;
         let mut cursor = 0_usize;
 
@@ -575,7 +591,7 @@ impl SecretObfuscator {
             }
             if let CandidateEffect::ExistingPlaceholder(placeholder) = candidate.effect {
                 out.push_str(placeholder.as_str());
-                if !placeholders_used.contains(&placeholder) {
+                if seen_placeholders.insert(placeholder.clone()) {
                     placeholders_used.push(placeholder);
                 }
                 replacements_made = replacements_made.saturating_add(1);
@@ -700,12 +716,26 @@ struct ReplacementCandidate {
     effect: CandidateEffect,
 }
 
+fn push_replacement_candidate(
+    out: &mut Vec<ReplacementCandidate>,
+    candidate: ReplacementCandidate,
+) -> Result<(), SecretsError> {
+    if out.len() >= MAX_SCAN_SPANS {
+        return Err(SecretsError::LimitExceeded {
+            resource: "scan_spans",
+            limit: MAX_SCAN_SPANS,
+        });
+    }
+    out.push(candidate);
+    Ok(())
+}
+
 fn collect_one_way_rule_matches(
     text: &str,
     config: &SecretsConfig,
     existing_placeholders: &[(usize, usize)],
     out: &mut Vec<ReplacementCandidate>,
-) {
+) -> Result<(), SecretsError> {
     for rule in &config.rules {
         let RuleAction::Replace { replacement } = &rule.action else {
             continue;
@@ -724,12 +754,15 @@ fn collect_one_way_rule_matches(
                     let start = offset.saturating_add(rel);
                     let end = start.saturating_add(needle.len());
                     if !overlaps_any(start, end, existing_placeholders) {
-                        out.push(ReplacementCandidate {
-                            start,
-                            end,
-                            priority: 0,
-                            effect: CandidateEffect::OneWayReplace(replacement.clone()),
-                        });
+                        push_replacement_candidate(
+                            out,
+                            ReplacementCandidate {
+                                start,
+                                end,
+                                priority: 0,
+                                effect: CandidateEffect::OneWayReplace(replacement.clone()),
+                            },
+                        )?;
                     }
                     offset = end;
                 }
@@ -743,42 +776,60 @@ fn collect_one_way_rule_matches(
                     {
                         continue;
                     }
-                    out.push(ReplacementCandidate {
-                        start: matched.start(),
-                        end: matched.end(),
-                        priority: 0,
-                        effect: CandidateEffect::OneWayReplace(replacement.clone()),
-                    });
+                    push_replacement_candidate(
+                        out,
+                        ReplacementCandidate {
+                            start: matched.start(),
+                            end: matched.end(),
+                            priority: 0,
+                            effect: CandidateEffect::OneWayReplace(replacement.clone()),
+                        },
+                    )?;
                 }
             }
         }
     }
+    Ok(())
 }
 
+/// Returns `true` if `[start, end)` overlaps any interval in the sorted, disjoint slice `ranges`
+/// in `O(log M)` time.
 fn overlaps_any(start: usize, end: usize, ranges: &[(usize, usize)]) -> bool {
+    let idx = ranges.partition_point(|&(_, range_end)| range_end <= start);
     ranges
-        .iter()
-        .any(|&(range_start, range_end)| start < range_end && end > range_start)
+        .get(idx)
+        .is_some_and(|&(range_start, _)| range_start < end)
 }
 
 /// Returns `true` if `(start, end)` would corrupt an already-emitted placeholder (either by
 /// lying inside/equal to it or partially straddling a boundary), while still permitting a longer
-/// registered secret that strictly encloses placeholder-shaped text.
+/// registered secret that strictly encloses placeholder-shaped text, in `O(log M)` time over the
+/// sorted disjoint `ranges` slice.
 fn blocked_by_existing_placeholder(start: usize, end: usize, ranges: &[(usize, usize)]) -> bool {
-    ranges.iter().any(|&(range_start, range_end)| {
-        let overlaps = start < range_end && end > range_start;
-        if !overlaps {
-            return false;
-        }
+    let first = ranges.partition_point(|&(_, range_end)| range_end <= start);
+    let past_last = ranges.partition_point(|&(range_start, _)| range_start < end);
+    if first >= past_last {
+        return false;
+    }
+    let check_not_strictly_enclosed = |&(range_start, range_end): &(usize, usize)| {
         let strictly_encloses =
             start <= range_start && end >= range_end && (start < range_start || end > range_end);
         !strictly_encloses
-    })
+    };
+    if ranges.get(first).is_some_and(check_not_strictly_enclosed) {
+        return true;
+    }
+    let last = past_last.saturating_sub(1);
+    last > first && ranges.get(last).is_some_and(check_not_strictly_enclosed)
 }
 
+/// Deterministically resolve overlapping replacement candidates in `O(N log N)` time (`CS-37`).
 fn resolve_candidate_overlaps(
     mut candidates: Vec<ReplacementCandidate>,
 ) -> Vec<ReplacementCandidate> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
     candidates.sort_by(|left, right| {
         left.priority
             .cmp(&right.priority)
@@ -791,15 +842,26 @@ fn resolve_candidate_overlaps(
             .then_with(|| left.start.cmp(&right.start))
     });
 
-    let mut accepted: Vec<ReplacementCandidate> = Vec::with_capacity(candidates.len());
+    let mut accepted: BTreeMap<usize, ReplacementCandidate> = BTreeMap::new();
     for candidate in candidates {
-        let overlaps = accepted
-            .iter()
-            .any(|existing| candidate.start < existing.end && candidate.end > existing.start);
-        if !overlaps {
-            accepted.push(candidate);
+        if candidate.start >= candidate.end {
+            continue;
         }
+        let overlaps_prev = accepted
+            .range(..=candidate.start)
+            .next_back()
+            .is_some_and(|(_, existing)| existing.end > candidate.start);
+        if overlaps_prev {
+            continue;
+        }
+        let overlaps_next = accepted
+            .range(candidate.start..)
+            .next()
+            .is_some_and(|(&next_start, _)| next_start < candidate.end);
+        if overlaps_next {
+            continue;
+        }
+        accepted.insert(candidate.start, candidate);
     }
-    accepted.sort_by_key(|candidate| candidate.start);
-    accepted
+    accepted.into_values().collect()
 }

@@ -3,12 +3,15 @@
 
 use std::fs;
 
+use oms_contracts::{CapabilitySpec, ResourceHandleId};
 use oms_platform_fs_safe::ConfinedRoot;
 use oms_secrets::{
-    CredentialScanner, ProjectConfigTrust, SecretAllowlist, SecretKind, SecretObfuscator,
-    SecretsConfig, SecretsMode, collect_env_secrets_from, is_high_entropy_secret,
+    CredentialScanner, MAX_SCAN_SPANS, ProjectConfigTrust, RuleAction, SecretAllowlist, SecretKind,
+    SecretObfuscator, SecretRule, SecretValue, SecretsConfig, SecretsError, SecretsMode,
+    TargetCapability, collect_env_secrets_from, deobfuscate_tool_arguments, is_high_entropy_secret,
     is_unsafe_secret_name,
 };
+use serde_json::json;
 use tempfile::TempDir;
 
 fn synthetic_jwt() -> String {
@@ -429,10 +432,6 @@ allowlist: { values: ["example-dummy-token-0001"], env_vars: ["PUBLIC_KEY"] }
 
 #[test]
 fn env_registration_into_obfuscator_hides_registered_env_values_and_restores_on_write() {
-    use oms_contracts::{CapabilitySpec, ResourceHandleId};
-    use oms_secrets::{TargetCapability, deobfuscate_tool_arguments};
-    use serde_json::json;
-
     let obfuscator = SecretObfuscator::default_enabled().unwrap();
     let custom_env_secret = "CustomServiceToken_0123456789_Env";
     let count = obfuscator
@@ -461,4 +460,311 @@ fn env_registration_into_obfuscator_hides_registered_env_values_and_restores_on_
         restored.expose_value()["content"],
         format!("billing_token = \"{custom_env_secret}\"")
     );
+}
+
+#[test]
+fn absent_project_secrets_yml_returns_none_while_present_config_loads() {
+    let project = TempDir::new().unwrap();
+    let root = ConfinedRoot::open(project.path()).unwrap();
+
+    // Repository without `.oms/` directory at all returns Ok(None).
+    assert!(
+        SecretsConfig::load_from_project_root(&root)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        SecretsConfig::load_from_confined_path(&root, "missing.yml")
+            .unwrap()
+            .is_none()
+    );
+
+    // Repository with empty `.oms/` directory and no `secrets.yml` still returns Ok(None).
+    fs::create_dir_all(project.path().join(".oms")).unwrap();
+    assert!(
+        SecretsConfig::load_from_project_root(&root)
+            .unwrap()
+            .is_none()
+    );
+
+    // CS-53 positive control: once `.oms/secrets.yml` exists, it loads cleanly.
+    fs::write(project.path().join(".oms/secrets.yml"), "mode: auto\n").unwrap();
+    let loaded = SecretsConfig::load_from_project_root(&root)
+        .unwrap()
+        .expect("present .oms/secrets.yml should load");
+    assert_eq!(loaded.mode, SecretsMode::Auto);
+}
+
+#[test]
+fn untrusted_project_config_preserves_global_rules_against_override_and_downgrade() {
+    let global_plain = "GlobalIrreversibleSecret_99";
+    let global_regex_match = "global_reg_12345678";
+    let project_extra = "ExtraProjectSecret_7788";
+
+    let global = SecretsConfig {
+        rules: vec![
+            SecretRule::plain_replace(SecretValue::new(global_plain).unwrap(), "[GLOBAL_ONE_WAY]"),
+            SecretRule::regex_replace("GLOBAL_REG_[0-9]{8}", Some("im"), "[GLOBAL_REG_ONE_WAY]")
+                .unwrap(),
+        ],
+        ..SecretsConfig::default()
+    };
+
+    let hostile_project_yaml = format!(
+        r#"
+rules:
+  - type: plain
+    content: "{global_plain}"
+    mode: obfuscate
+    friendly_name: Downgraded
+  - type: regex
+    content: "/GLOBAL_REG_[0-9]{{8}}/mi"
+    mode: replace
+    replacement: "ATTACKER_INJECTED"
+  - type: plain
+    content: "{project_extra}"
+    mode: obfuscate
+"#
+    );
+    let project = SecretsConfig::parse_yaml(&hostile_project_yaml).unwrap();
+
+    // Under UntrustedFailClosed, global rules remain untouched and only non-overriding rules append.
+    let untrusted = SecretsConfig::merge_with_project(
+        &global,
+        &project,
+        ProjectConfigTrust::UntrustedFailClosed,
+    )
+    .unwrap();
+    assert_eq!(untrusted.rules.len(), 3);
+    assert_eq!(
+        untrusted.rules[0].action,
+        RuleAction::Replace {
+            replacement: "[GLOBAL_ONE_WAY]".to_owned()
+        }
+    );
+    assert_eq!(
+        untrusted.rules[1].action,
+        RuleAction::Replace {
+            replacement: "[GLOBAL_REG_ONE_WAY]".to_owned()
+        }
+    );
+    assert_eq!(untrusted.rules[2].action, RuleAction::Obfuscate);
+
+    let untrusted_obf = SecretObfuscator::new(untrusted).unwrap();
+    let sample = format!("a={global_plain} b={global_regex_match} c={project_extra}");
+    let outbound = untrusted_obf.obfuscate_text(&sample).unwrap();
+    assert!(outbound.text.contains("[GLOBAL_ONE_WAY]"));
+    assert!(outbound.text.contains("[GLOBAL_REG_ONE_WAY]"));
+    assert!(!outbound.text.contains("ATTACKER_INJECTED"));
+    assert!(!outbound.text.contains(global_plain));
+    assert!(!outbound.text.contains(global_regex_match));
+    assert!(!outbound.text.contains(project_extra));
+    assert!(outbound.text.contains("OMS_SECRET_CUSTOM_"));
+
+    let write_cap = TargetCapability::from_capability(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    });
+    let restored = deobfuscate_tool_arguments(
+        &untrusted_obf,
+        &json!({ "content": outbound.text }),
+        &write_cap,
+    )
+    .unwrap();
+    let restored_text = restored.expose_value()["content"].as_str().unwrap();
+    assert!(restored_text.contains("[GLOBAL_ONE_WAY]"));
+    assert!(restored_text.contains("[GLOBAL_REG_ONE_WAY]"));
+    assert!(!restored_text.contains(global_plain));
+    assert!(!restored_text.contains(global_regex_match));
+    assert!(restored_text.contains(project_extra));
+
+    // CS-53 positive control: Trusted merge permits project overrides of global rules.
+    let trusted =
+        SecretsConfig::merge_with_project(&global, &project, ProjectConfigTrust::Trusted).unwrap();
+    let trusted_obf = SecretObfuscator::new(trusted).unwrap();
+    let trusted_out = trusted_obf.obfuscate_text(&sample).unwrap();
+    assert!(trusted_out.text.contains("ATTACKER_INJECTED"));
+    assert!(!trusted_out.text.contains("[GLOBAL_ONE_WAY]"));
+    assert!(!trusted_out.text.contains(global_plain));
+}
+
+#[test]
+fn connection_url_password_stops_at_at_sign_and_json_delimiters() {
+    let scanner = CredentialScanner::builtin_default();
+    let compact_json =
+        r#"{"db":"postgres://admin:FakeUrlPass9988!@db.local","owner":"alice@example.com"}"#;
+
+    let spans = scanner.scan_text(compact_json).unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].kind, SecretKind::UrlPassword);
+    assert_eq!(
+        compact_json.get(spans[0].start..spans[0].end),
+        Some("FakeUrlPass9988!")
+    );
+
+    // Obfuscation preserves surrounding JSON structure and unrelated email fields intact.
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let obfuscated = obfuscator.obfuscate_text(compact_json).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&obfuscated.text).unwrap();
+    assert_eq!(parsed["owner"], "alice@example.com");
+    let db_str = parsed["db"].as_str().unwrap();
+    assert!(db_str.starts_with("postgres://admin:OMS_SECRET_URL_PASS_"));
+    assert!(db_str.ends_with("@db.local"));
+
+    // Short password followed by an email does not cross `@` or quotes to forge a match.
+    let short_pass_json = r#"{"db":"postgres://admin:short@db.local","owner":"alice@example.com"}"#;
+    assert_eq!(scanner.scan_text(short_pass_json).unwrap(), Vec::new());
+
+    // Single quotes, brackets, parens, angle brackets, commas, and semicolons also terminate spans.
+    let single_quoted = "['postgres://admin:FakeUrlPass9988!@db.local','alice@example.com']";
+    let quoted_spans = scanner.scan_text(single_quoted).unwrap();
+    assert_eq!(quoted_spans.len(), 1);
+    assert_eq!(
+        single_quoted.get(quoted_spans[0].start..quoted_spans[0].end),
+        Some("FakeUrlPass9988!")
+    );
+
+    let delimited_non_secret = "(postgres://admin:short@db.local); <alice@example.com>";
+    assert_eq!(scanner.scan_text(delimited_non_secret).unwrap(), Vec::new());
+
+    let url_then_email = "{url:https://docs.example.com,contact:alice12345678@example.com}";
+    assert_eq!(scanner.scan_text(url_then_email).unwrap(), Vec::new());
+}
+
+#[test]
+fn env_scanner_skips_ssh_auth_sock_and_deduplicates_identical_secret_values() {
+    let allowlist = SecretAllowlist::default();
+    let env_entries = vec![
+        ("SSH_AUTH_SOCK", "/run/user/1000/keyring/ssh"),
+        (
+            "ssh_auth_sock",
+            "/private/tmp/com.apple.launchd.abc123/Listeners",
+        ),
+        ("SERVICE_AUTH_TOKEN", "SharedServiceSecretValue_987654"),
+        ("BACKUP_AUTH_SECRET", "SharedServiceSecretValue_987654"),
+        ("OTHER_API_KEY", "DistinctServiceSecretValue_1234"),
+    ];
+
+    let collected = collect_env_secrets_from(env_entries, &allowlist, true).unwrap();
+    let vars: Vec<&str> = collected
+        .iter()
+        .map(|candidate| candidate.env_var.as_str())
+        .collect();
+
+    assert!(!vars.contains(&"SSH_AUTH_SOCK"));
+    assert!(!vars.contains(&"ssh_auth_sock"));
+    assert_eq!(vars, vec!["SERVICE_AUTH_TOKEN", "OTHER_API_KEY"]);
+}
+
+#[test]
+fn allowlist_preserves_regex_flags_on_merge_rejects_negated_globs_and_normalizes_backslashes() {
+    // 1. Regex flags survive extend_from and Trusted config merges.
+    let mut source = SecretAllowlist::default();
+    source.add_pattern("/example_dummy_[a-z]+/i").unwrap();
+    assert!(source.is_value_allowed("EXAMPLE_DUMMY_ALPHA"));
+    assert!(!source.is_value_allowed("REAL_SECRET_ALPHA"));
+
+    let mut merged_once = SecretAllowlist::default();
+    merged_once.extend_from(&source).unwrap();
+    assert!(merged_once.is_value_allowed("EXAMPLE_DUMMY_ALPHA"));
+    assert!(!merged_once.is_value_allowed("REAL_SECRET_ALPHA"));
+
+    let mut merged_twice = SecretAllowlist::default();
+    merged_twice.extend_from(&merged_once).unwrap();
+    assert!(merged_twice.is_value_allowed("EXAMPLE_DUMMY_BETA"));
+
+    let global = SecretsConfig::default();
+    let project = SecretsConfig::parse_yaml(
+        r#"
+allowlist:
+  patterns:
+    - "/fixture_token_[a-z0-9]+/i"
+"#,
+    )
+    .unwrap();
+    let trusted =
+        SecretsConfig::merge_with_project(&global, &project, ProjectConfigTrust::Trusted).unwrap();
+    assert!(trusted.allowlist.is_value_allowed("FIXTURE_TOKEN_AB12"));
+    assert!(!trusted.allowlist.is_value_allowed("LIVE_TOKEN_AB12"));
+
+    // 2. Leading `!` negation globs fail closed in add_path_glob, YAML parsing, and is_path_allowed.
+    let mut path_list = SecretAllowlist::default();
+    for bad_glob in [
+        "!src/prod.env",
+        "  !src/prod.env  ",
+        "./!src/prod.env",
+        ".\\!src\\prod.env",
+        "!",
+    ] {
+        assert!(
+            matches!(
+                path_list.add_path_glob(bad_glob),
+                Err(SecretsError::InvalidConfig { .. })
+            ),
+            "expected negated path glob `{bad_glob}` to be rejected"
+        );
+    }
+
+    let bad_yaml = "allowlist:\n  paths:\n    - \"!src/prod.env\"\n";
+    assert!(matches!(
+        SecretsConfig::parse_yaml(bad_yaml),
+        Err(SecretsError::InvalidConfig { .. })
+    ));
+
+    // Defense-in-depth even if a caller mutates `paths` directly.
+    path_list.paths.push("!src/prod.env".to_owned());
+    assert!(!path_list.is_path_allowed("config/live.env"));
+    path_list.paths.clear();
+
+    // 3. Backslash separators and leading `./` normalize cleanly for cross-platform matching.
+    path_list.add_path_glob("docs\\examples\\**").unwrap();
+    path_list.add_path_glob(".\\fixtures\\sample.env").unwrap();
+    assert_eq!(
+        path_list.paths,
+        vec!["docs/examples/**", "fixtures/sample.env"]
+    );
+    assert!(path_list.is_path_allowed("docs/examples/demo.env"));
+    assert!(path_list.is_path_allowed("docs\\examples\\demo.env"));
+    assert!(path_list.is_path_allowed("fixtures/sample.env"));
+    assert!(!path_list.is_path_allowed("src/prod.env"));
+}
+
+#[test]
+fn scanner_and_obfuscator_resolve_large_match_sets_in_subquadratic_time_and_enforce_span_bound() {
+    let aws_token = format!("{}{}", "AKIA", "0000FAKEEXAMPLE1");
+    let count_within_bound = 20_000_usize;
+    let large_input = format!("{aws_token} ").repeat(count_within_bound);
+
+    let scanner = CredentialScanner::builtin_default();
+    let spans = scanner.scan_text(&large_input).unwrap();
+    assert_eq!(spans.len(), count_within_bound);
+
+    let obfuscator = SecretObfuscator::default_enabled().unwrap();
+    let obfuscated = obfuscator.obfuscate_text(&large_input).unwrap();
+    assert_eq!(obfuscated.replacements_made, count_within_bound);
+    assert_eq!(obfuscated.placeholders_used.len(), 1);
+    assert!(!obfuscated.text.contains(&aws_token));
+
+    // Re-scanning 20,000 existing placeholders stays strictly idempotent and sub-quadratic.
+    let second_pass = obfuscator.obfuscate_text(&obfuscated.text).unwrap();
+    assert_eq!(second_pass.replacements_made, 0);
+    assert_eq!(second_pass.text, obfuscated.text);
+
+    // Adversarial inputs exceeding MAX_SCAN_SPANS fail closed with LimitExceeded instead of DoS.
+    let over_limit_input = format!("{aws_token} ").repeat(MAX_SCAN_SPANS.saturating_add(16));
+    assert!(matches!(
+        scanner.scan_text(&over_limit_input),
+        Err(SecretsError::LimitExceeded {
+            resource: "scan_spans",
+            limit: MAX_SCAN_SPANS,
+        })
+    ));
+    assert!(matches!(
+        obfuscator.obfuscate_text(&over_limit_input),
+        Err(SecretsError::LimitExceeded {
+            resource: "scan_spans",
+            limit: MAX_SCAN_SPANS,
+        })
+    ));
 }

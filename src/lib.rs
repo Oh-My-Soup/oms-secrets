@@ -68,7 +68,7 @@ pub use store::{
     UserSecretBrokerSpec, UserSecretStore, VaultKeyLocator, revoke_brokered_user_secret,
 };
 pub use types::{
-    MAX_JSON_WALK_DEPTH, MAX_PLACEHOLDER_KIND_LEN, MAX_SCAN_INPUT_BYTES,
+    MAX_JSON_WALK_DEPTH, MAX_PLACEHOLDER_KIND_LEN, MAX_SCAN_INPUT_BYTES, MAX_SCAN_SPANS,
     MAX_SECRET_DESCRIPTION_BYTES, MAX_SECRET_NAME_LEN, MAX_SECRET_VALUE_BYTES, MAX_SESSION_SECRETS,
     MIN_OBFUSCATE_SECRET_LEN, PLACEHOLDER_HEX_LEN, PLACEHOLDER_PREFIX, SESSION_HMAC_KEY_LEN,
     SecretKind, SecretName, SecretPlaceholder, SecretValue, SecretsMode, SessionHmacKey,
