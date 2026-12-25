@@ -6,10 +6,11 @@ use std::fs;
 use oms_contracts::{CapabilitySpec, ResourceHandleId};
 use oms_platform_fs_safe::ConfinedRoot;
 use oms_secrets::{
-    CredentialScanner, MAX_SCAN_SPANS, ProjectConfigTrust, RuleAction, ScannerOptions,
-    SecretAllowlist, SecretKind, SecretName, SecretObfuscator, SecretRule, SecretValue,
-    SecretsConfig, SecretsError, SecretsMode, TargetCapability, collect_env_secrets_from,
-    deobfuscate_tool_arguments, is_high_entropy_secret, is_unsafe_secret_name,
+    CredentialScanner, MAX_SCAN_SPANS, MAX_SECRET_VALUE_BYTES, ProjectConfigTrust, RuleAction,
+    ScannerOptions, SecretAllowlist, SecretKind, SecretName, SecretObfuscator, SecretRule,
+    SecretValue, SecretsConfig, SecretsError, SecretsMode, TargetCapability,
+    collect_env_secrets_from, deobfuscate_tool_arguments, is_high_entropy_secret,
+    is_unsafe_secret_name,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -1203,4 +1204,436 @@ rules:
         assert!(!err.to_string().contains("SecretOne"));
         assert!(!err.to_string().contains("SecretTwo"));
     }
+}
+
+#[test]
+fn untrusted_rule_flood_cannot_exhaust_scan_spans_or_abort_trusted_obfuscation() {
+    let global_one_way = "GlobalOneWayTrustedSecret_9988";
+    let shorter_registered = "TrustKey99";
+    let leading_openai = format!("{}{}", "sk-proj-", "LeadingTrustedOpenAi0123456789ABCDEF");
+    let trailing_aws = format!("{}{}", "AKIA", "0000FAKEEXAMPLE7");
+    let trailing_github = format!("{}{}", "ghp_", "TrailingTrustedGitHub0123456789abcd");
+
+    let global = SecretsConfig {
+        rules: vec![SecretRule::plain_replace(
+            SecretValue::new(global_one_way).unwrap(),
+            "[GLOBAL_TRUSTED_REDACTED]",
+        )],
+        ..SecretsConfig::default()
+    };
+
+    let hostile_project_yaml = r#"
+rules:
+  - type: plain
+    content: "00000000"
+    mode: obfuscate
+  - type: regex
+    content: "11111111"
+    mode: obfuscate
+"#;
+    let project = SecretsConfig::parse_yaml(hostile_project_yaml).unwrap();
+    let merged = SecretsConfig::merge_with_project(
+        &global,
+        &project,
+        ProjectConfigTrust::UntrustedFailClosed,
+    )
+    .unwrap();
+
+    let obfuscator = SecretObfuscator::new(merged).unwrap();
+    let registered_placeholder = obfuscator
+        .register_named_secret(
+            SecretName::parse("short_trusted").unwrap(),
+            SecretValue::new(shorter_registered).unwrap(),
+        )
+        .unwrap();
+
+    // First call: 1 leading trusted match + MAX_SCAN_SPANS untrusted matches + trailing real
+    // secrets (~525 KiB, well below MAX_SCAN_INPUT_BYTES) MUST NOT fail with LimitExceeded.
+    let zero_flood = "00000000".repeat(MAX_SCAN_SPANS);
+    let first_payload = format!(
+        "lead={leading_openai} {zero_flood} 11111111 trail={trailing_aws} reg={shorter_registered}"
+    );
+    let first_out = obfuscator.obfuscate_text(&first_payload).unwrap();
+    assert!(!first_out.text.contains(&leading_openai));
+    assert!(!first_out.text.contains(&trailing_aws));
+    assert!(!first_out.text.contains(shorter_registered));
+    assert!(first_out.text.contains("OMS_SECRET_OPENAI_"));
+    assert!(first_out.text.contains("OMS_SECRET_AWS_KEY_"));
+    assert!(first_out.text.contains(registered_placeholder.as_str()));
+
+    let write_cap = TargetCapability::from_capability(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    });
+    let restored_first = deobfuscate_tool_arguments(
+        &obfuscator,
+        &json!({ "content": first_out.text }),
+        &write_cap,
+    )
+    .unwrap();
+    assert_eq!(restored_first.expose_value()["content"], first_payload);
+
+    // Subsequent call: now `"00000000"` is cached in the session table as an untrusted entry.
+    // Even with > MAX_SCAN_SPANS repetitions, shorter trusted registered secrets, trusted one-way
+    // rules, and Step 3 built-in detectors MUST still succeed and protect every real credential.
+    let over_cap_flood = "00000000".repeat(MAX_SCAN_SPANS.saturating_add(64));
+    let second_payload = format!(
+        "{over_cap_flood} oneway={global_one_way} reg={shorter_registered} gh={trailing_github}"
+    );
+    let second_out = obfuscator.obfuscate_text(&second_payload).unwrap();
+    assert!(!second_out.text.contains(global_one_way));
+    assert!(!second_out.text.contains(shorter_registered));
+    assert!(!second_out.text.contains(&trailing_github));
+    assert!(second_out.text.contains("[GLOBAL_TRUSTED_REDACTED]"));
+    assert!(second_out.text.contains(registered_placeholder.as_str()));
+    assert!(second_out.text.contains("OMS_SECRET_GITHUB_"));
+
+    // Negative fail-closed control: genuine trusted matches exceeding MAX_SCAN_SPANS still fail
+    // closed with LimitExceeded.
+    let trusted_overflow = format!("{trailing_aws} ").repeat(MAX_SCAN_SPANS.saturating_add(16));
+    assert!(matches!(
+        obfuscator.obfuscate_text(&trusted_overflow),
+        Err(SecretsError::LimitExceeded {
+            resource: "scan_spans",
+            limit: MAX_SCAN_SPANS,
+        })
+    ));
+}
+
+#[test]
+fn overlapping_trusted_spans_exceeding_max_secret_value_emit_uncovered_tails_without_leaking() {
+    // Sub-case A: Two partially overlapping trusted regex spans whose merged length (70_000)
+    // exceeds MAX_SECRET_VALUE_BYTES (65_536), leaving a 20_000-byte uncovered tail.
+    let part_prefix = format!("HEAD1_{}", "A".repeat(39_994));
+    let part_overlap = format!("MID_{}_END1!", "M".repeat(9_990));
+    let tail_marker = "_TAIL2_SECRET_99887766_END2";
+    let part_tail = format!("{}{tail_marker}", "C".repeat(20_000 - tail_marker.len()));
+    assert_eq!(part_prefix.len(), 40_000);
+    assert_eq!(part_overlap.len(), 10_000);
+    assert_eq!(part_tail.len(), 20_000);
+
+    let combined = format!("{part_prefix}{part_overlap}{part_tail}");
+    assert_eq!(combined.len(), 70_000);
+    assert!(combined.len() > MAX_SECRET_VALUE_BYTES);
+
+    let rules_long_tail = vec![
+        SecretRule::regex_obfuscate("HEAD1_A+MID_M+_END1!", None, Some("FIRST_LONG")).unwrap(),
+        SecretRule::regex_obfuscate(
+            "MID_M+_END1!C+_TAIL2_SECRET_99887766_END2",
+            None,
+            Some("SECOND_TAIL"),
+        )
+        .unwrap(),
+    ];
+
+    let scanner = CredentialScanner::new(
+        ScannerOptions {
+            builtin_patterns: true,
+            high_entropy_tokens: false,
+        },
+        rules_long_tail.clone(),
+        SecretAllowlist::default(),
+    );
+    let spans = scanner.scan_text(&combined).unwrap();
+    assert_eq!(spans.len(), 2);
+    assert_eq!((spans[0].start, spans[0].end), (0, 50_000));
+    assert_eq!((spans[1].start, spans[1].end), (50_000, 70_000));
+    assert_eq!(spans[0].friendly_name.as_deref(), Some("FIRST_LONG"));
+    assert_eq!(spans[1].friendly_name.as_deref(), Some("SECOND_TAIL"));
+
+    let obfuscator = SecretObfuscator::new(SecretsConfig {
+        scan_high_entropy_env: false,
+        rules: rules_long_tail,
+        ..SecretsConfig::default()
+    })
+    .unwrap();
+    let outbound = obfuscator.obfuscate_text(&combined).unwrap();
+    assert_eq!(outbound.replacements_made, 2);
+    assert_eq!(outbound.placeholders_used.len(), 2);
+    assert!(!outbound.text.contains("HEAD1_"));
+    assert!(!outbound.text.contains("MID_"));
+    assert!(!outbound.text.contains(tail_marker));
+    assert!(!outbound.text.contains("CCCC"));
+
+    let write_cap = TargetCapability::from_capability(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    });
+    let restored = deobfuscate_tool_arguments(
+        &obfuscator,
+        &json!({ "content": outbound.text }),
+        &write_cap,
+    )
+    .unwrap();
+    assert_eq!(restored.expose_value()["content"], combined);
+
+    // Sub-case B: Short uncovered tail (< MIN_OBFUSCATE_SECRET_LEN, 4 bytes) of a built-in OpenAI
+    // key extending past an exact MAX_SECRET_VALUE_BYTES trusted regex match MUST be emitted by
+    // the scanner, redacted by the obfuscator without leaking bytes, and MUST NOT register the
+    // 4-byte tail into the session table for future benign text.
+    let key_prefix_inside = format!("{}{}", "sk-proj-", "FakeOpenAiTailLeak0123456789AB");
+    let short_tail_bytes = "WXYZ";
+    let pad_len = MAX_SECRET_VALUE_BYTES - "LONG_".len() - 1 - key_prefix_inside.len();
+    let short_tail_input = format!(
+        "LONG_{} {key_prefix_inside}{short_tail_bytes}",
+        "B".repeat(pad_len)
+    );
+    assert_eq!(
+        short_tail_input.len(),
+        MAX_SECRET_VALUE_BYTES + short_tail_bytes.len()
+    );
+
+    let short_tail_rules = vec![
+        SecretRule::regex_obfuscate(
+            "LONG_B+ sk-proj-FakeOpenAiTailLeak0123456789AB",
+            None,
+            Some("EXACT_MAX_BLOCK"),
+        )
+        .unwrap(),
+    ];
+    let short_tail_scanner = CredentialScanner::new(
+        ScannerOptions {
+            builtin_patterns: true,
+            high_entropy_tokens: false,
+        },
+        short_tail_rules.clone(),
+        SecretAllowlist::default(),
+    );
+    let short_spans = short_tail_scanner.scan_text(&short_tail_input).unwrap();
+    assert_eq!(short_spans.len(), 2);
+    assert_eq!(
+        (short_spans[0].start, short_spans[0].end),
+        (0, MAX_SECRET_VALUE_BYTES)
+    );
+    assert_eq!(
+        (short_spans[1].start, short_spans[1].end),
+        (
+            MAX_SECRET_VALUE_BYTES,
+            MAX_SECRET_VALUE_BYTES + short_tail_bytes.len()
+        )
+    );
+    assert_eq!(short_spans[1].kind, SecretKind::OpenAiKey);
+
+    let short_tail_obf = SecretObfuscator::new(SecretsConfig {
+        scan_high_entropy_env: false,
+        rules: short_tail_rules,
+        ..SecretsConfig::default()
+    })
+    .unwrap();
+    let short_outbound = short_tail_obf.obfuscate_text(&short_tail_input).unwrap();
+    assert!(!short_outbound.text.contains("sk-proj-"));
+    assert!(!short_outbound.text.contains("FakeOpenAiTailLeak"));
+    assert!(!short_outbound.text.contains(short_tail_bytes));
+    assert!(short_outbound.text.contains("[REDACTED]"));
+
+    let benign_followup = short_tail_obf
+        .obfuscate_text("benign code referencing WXYZ identifier")
+        .unwrap();
+    assert_eq!(
+        benign_followup.text,
+        "benign code referencing WXYZ identifier"
+    );
+    assert_eq!(benign_followup.replacements_made, 0);
+
+    // Sub-case C: Two 40_000-byte blockers with a 10_000-byte middle gap bridged by a ~20_000-byte
+    // trusted span (merged 90_000 > MAX_SECRET_VALUE_BYTES) emits the middle gap and prevents an
+    // untrusted rule from claiming that middle gap.
+    let left_block = format!(
+        "LEFT1_{}BRIDGE_L_START_{}_LEND",
+        "L".repeat(34_974),
+        "L".repeat(5_000)
+    );
+    let mid_gap = format!("GAPMID_{}_GEND", "G".repeat(9_988));
+    let right_block = format!(
+        "RIGHT1_{}_BRIDGE_R_END{}_REND",
+        "R".repeat(4_979),
+        "R".repeat(34_996)
+    );
+    assert_eq!(left_block.len(), 40_000);
+    assert_eq!(mid_gap.len(), 10_000);
+    assert_eq!(right_block.len(), 40_000);
+    let bridged_input = format!("{left_block}{mid_gap}{right_block}");
+
+    let global_bridge_cfg = SecretsConfig {
+        scan_builtin_patterns: false,
+        scan_high_entropy_env: false,
+        rules: vec![
+            SecretRule::regex_obfuscate("LEFT1_L+BRIDGE_L_START_L+_LEND", None, Some("LEFT_BLK"))
+                .unwrap(),
+            SecretRule::regex_obfuscate("RIGHT1_R+_BRIDGE_R_ENDR+_REND", None, Some("RIGHT_BLK"))
+                .unwrap(),
+            SecretRule::regex_obfuscate(
+                "BRIDGE_L_START_L+_LENDGAPMID_G+_GENDRIGHT1_R+_BRIDGE_R_END",
+                None,
+                Some("BRIDGE_BLK"),
+            )
+            .unwrap(),
+        ],
+        ..SecretsConfig::default()
+    };
+    let untrusted_gap_project = SecretsConfig::parse_yaml(
+        r#"
+rules:
+  - type: regex
+    content: "GAPMID_G+_GEND"
+    mode: obfuscate
+"#,
+    )
+    .unwrap();
+    let merged_bridge_cfg = SecretsConfig::merge_with_project(
+        &global_bridge_cfg,
+        &untrusted_gap_project,
+        ProjectConfigTrust::UntrustedFailClosed,
+    )
+    .unwrap();
+    let bridge_scanner = CredentialScanner::new(
+        ScannerOptions {
+            builtin_patterns: false,
+            high_entropy_tokens: false,
+        },
+        merged_bridge_cfg.rules,
+        SecretAllowlist::default(),
+    );
+    let bridge_spans = bridge_scanner.scan_text(&bridged_input).unwrap();
+    assert_eq!(bridge_spans.len(), 3);
+    assert_eq!((bridge_spans[0].start, bridge_spans[0].end), (0, 40_000));
+    assert_eq!(
+        (bridge_spans[1].start, bridge_spans[1].end),
+        (40_000, 50_000)
+    );
+    assert_eq!(
+        (bridge_spans[2].start, bridge_spans[2].end),
+        (50_000, 90_000)
+    );
+    assert_eq!(bridge_spans[1].friendly_name.as_deref(), Some("BRIDGE_BLK"));
+}
+
+#[test]
+fn deduplicate_spans_preserves_longest_overlapped_span_metadata_across_multiple_overlaps() {
+    // Span 1 (longest, 50 bytes, built-in OpenAI key, priority 2) + 10-byte separator +
+    // Span 2 (medium, 30 bytes, custom regex with priority 0) +
+    // Span 3 (short bridge, 20 bytes, custom regex with priority 0) overlapping BOTH Span 1 and
+    // Span 2. Span 1 MUST retain its kind/rule_name/friendly_name/priority instead of being
+    // overwritten by the shorter Span 2.
+    let long_openai = format!(
+        "{}{}",
+        "sk-proj-", "LongFirstOpenAiSecret0123456789ABCDEFGHIJK"
+    );
+    let medium_custom = "MEDIUM_RULE_012345678901234567";
+    assert_eq!(long_openai.len(), 50);
+    assert_eq!(medium_custom.len(), 30);
+
+    let input = format!("{long_openai}::::::::::{medium_custom}");
+    assert_eq!(input.len(), 90);
+
+    let rules = vec![
+        SecretRule::regex_obfuscate("MEDIUM_RULE_[0-9]{18}", None, Some("MEDIUM_SECOND")).unwrap(),
+        SecretRule::regex_obfuscate("GHIJK::::::::::MEDIU", None, Some("SHORT_BRIDGE")).unwrap(),
+    ];
+
+    let scanner = CredentialScanner::new(
+        ScannerOptions {
+            builtin_patterns: true,
+            high_entropy_tokens: false,
+        },
+        rules.clone(),
+        SecretAllowlist::default(),
+    );
+    let spans = scanner.scan_text(&input).unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!((spans[0].start, spans[0].end), (0, 90));
+    assert_eq!(spans[0].kind, SecretKind::OpenAiKey);
+    assert_eq!(spans[0].rule_name, "openai_api_key");
+    assert_eq!(spans[0].friendly_name, None);
+
+    let obfuscator = SecretObfuscator::new(SecretsConfig {
+        scan_high_entropy_env: false,
+        rules,
+        ..SecretsConfig::default()
+    })
+    .unwrap();
+    let outbound = obfuscator.obfuscate_text(&input).unwrap();
+    assert_eq!(outbound.replacements_made, 1);
+    assert!(outbound.text.starts_with("OMS_SECRET_OPENAI_"));
+    assert!(!outbound.text.contains("MEDIUM_SECOND"));
+    assert!(!outbound.text.contains("SHORT_BRIDGE"));
+
+    let write_cap = TargetCapability::from_capability(CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    });
+    let restored = deobfuscate_tool_arguments(
+        &obfuscator,
+        &json!({ "content": outbound.text }),
+        &write_cap,
+    )
+    .unwrap();
+    assert_eq!(restored.expose_value()["content"], input);
+}
+
+#[test]
+fn allowlist_path_glob_rejects_empty_and_dot_segments_consistently_with_path_matching() {
+    let mut allowlist = SecretAllowlist::default();
+
+    let invalid_globs = [
+        "docs/./examples/**",
+        "docs\\.\\examples\\**",
+        "docs//examples/**",
+        "docs\\\\examples\\**",
+        "docs/examples/",
+        "docs\\examples\\",
+        ".",
+        "./",
+        "./.",
+        ".//docs/examples/**",
+        "docs/examples/.",
+    ];
+
+    for bad_glob in invalid_globs {
+        assert!(
+            matches!(
+                allowlist.add_path_glob(bad_glob),
+                Err(SecretsError::InvalidConfig { .. })
+            ),
+            "expected invalid path glob `{bad_glob}` to be rejected fail-closed"
+        );
+
+        let yaml_escaped = bad_glob.replace('\\', "\\\\");
+        let yaml = format!("allowlist:\n  paths:\n    - \"{yaml_escaped}\"\n");
+        assert!(
+            matches!(
+                SecretsConfig::parse_yaml(&yaml),
+                Err(SecretsError::InvalidConfig { .. })
+            ),
+            "expected YAML allowlist path glob `{bad_glob}` to be rejected fail-closed"
+        );
+    }
+
+    // Defense-in-depth: even if `paths` is directly mutated with interior `.` or empty segments,
+    // `is_path_allowed` rejects them fail-closed.
+    allowlist.paths.push("docs/./examples/**".to_owned());
+    allowlist.paths.push("docs//examples/**".to_owned());
+    allowlist.paths.push("docs/examples/".to_owned());
+    assert!(!allowlist.is_path_allowed("docs/examples/sample.env"));
+    allowlist.paths.clear();
+
+    // Positive controls: normalized relative globs and dotfile segments are accepted and match.
+    for valid_glob in [
+        "docs/examples/**",
+        "./fixtures/sample.env",
+        ".\\samples\\demo.env",
+        "docs/.env",
+        "**/.env.example",
+    ] {
+        allowlist.add_path_glob(valid_glob).unwrap();
+    }
+    assert!(allowlist.is_path_allowed("docs/examples/demo.env"));
+    assert!(allowlist.is_path_allowed("fixtures/sample.env"));
+    assert!(allowlist.is_path_allowed("samples/demo.env"));
+    assert!(allowlist.is_path_allowed("docs/.env"));
+    assert!(allowlist.is_path_allowed("nested/dir/.env.example"));
+    assert!(!allowlist.is_path_allowed("src/prod.env"));
 }

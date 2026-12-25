@@ -24,6 +24,7 @@ pub(super) enum CandidateEffect {
         kind: SecretKind,
         friendly_name: Option<String>,
         untrusted_source: bool,
+        redact_if_short: bool,
     },
 }
 
@@ -39,6 +40,15 @@ impl CandidateEffect {
         match self {
             Self::MintReversible { friendly_name, .. } => friendly_name.as_deref(),
             Self::OneWayReplace(_) | Self::ExistingPlaceholder { .. } => None,
+        }
+    }
+
+    fn redact_if_short(&self) -> bool {
+        match self {
+            Self::MintReversible {
+                redact_if_short, ..
+            } => *redact_if_short,
+            Self::OneWayReplace(_) | Self::ExistingPlaceholder { .. } => false,
         }
     }
 }
@@ -171,6 +181,7 @@ pub(super) fn resolve_candidate_overlaps(
                     kind,
                     friendly_name: friendly.clone(),
                     untrusted_source: false,
+                    redact_if_short: false,
                 }
             } else {
                 CandidateEffect::OneWayReplace("[REDACTED]".to_owned())
@@ -312,8 +323,10 @@ fn insert_trusted_reversible(
     let mut merged_start = candidate.start;
     let mut merged_end = candidate.end;
     let mut all_reversible = !matches!(candidate.effect, CandidateEffect::OneWayReplace(_));
+    let mut all_redact_if_short = candidate.effect.redact_if_short();
     let mut winning_len = candidate.end.saturating_sub(candidate.start);
     let mut winning_priority = candidate.priority;
+    let mut winning_start = candidate.start;
     let mut winning_kind = candidate.effect.kind();
     let mut winning_friendly = candidate.effect.friendly_name().map(str::to_owned);
 
@@ -327,12 +340,16 @@ fn insert_trusted_reversible(
         }
         merged_start = merged_start.min(existing.start);
         merged_end = merged_end.max(existing.end);
+        all_redact_if_short &= existing.effect.redact_if_short();
         let existing_len = existing.end.saturating_sub(existing.start);
-        if existing_len > winning_len
-            || (existing_len == winning_len && existing.priority < winning_priority)
-        {
+        let existing_wins = existing_len > winning_len
+            || (existing_len == winning_len
+                && (existing.priority < winning_priority
+                    || (existing.priority == winning_priority && existing.start < winning_start)));
+        if existing_wins {
             winning_len = existing_len;
             winning_priority = existing.priority;
+            winning_start = existing.start;
             winning_kind = existing.effect.kind();
             winning_friendly = existing.effect.friendly_name().map(str::to_owned);
         }
@@ -359,6 +376,7 @@ fn insert_trusted_reversible(
                     kind: winning_kind,
                     friendly_name: winning_friendly,
                     untrusted_source: false,
+                    redact_if_short: all_redact_if_short,
                 },
             },
         );
@@ -375,6 +393,7 @@ fn insert_trusted_reversible(
                 kind,
                 friendly_name: friendly.clone(),
                 untrusted_source: false,
+                redact_if_short: false,
             }
         } else {
             CandidateEffect::OneWayReplace("[REDACTED]".to_owned())

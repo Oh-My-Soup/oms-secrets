@@ -1,4 +1,4 @@
-//! Reversible ephemeral HMAC-SHA256 [`SecretObfuscator`] (`[P1-26]`, `R19`, `CS-54`, `CS-56`).
+//! Reversible ephemeral HMAC-SHA256 [`SecretObfuscator`] (`R19`, `CS-54`, `CS-56`).
 //!
 //! Scans outbound file reads, tool results, and JSON payloads for registered and pattern-matched
 //! credentials, replacing them with stable per-session `OMS_SECRET_<KIND>_<16hex>` tokens so raw
@@ -58,7 +58,7 @@ pub struct ObfuscatedText {
     pub placeholders_used: Vec<SecretPlaceholder>,
 }
 
-/// Ephemeral per-session HMAC-SHA256 secret obfuscator (`[P1-26]`).
+/// Ephemeral per-session HMAC-SHA256 secret obfuscator.
 ///
 /// Thread-safe (`Send + Sync`), zeroizes all secret values and key material on [`Drop`], and
 /// redacts all sensitive state in [`fmt::Debug`].
@@ -298,7 +298,10 @@ impl SecretObfuscator {
 
         let existing_placeholder_ranges = collect_known_placeholder_ranges_in_str(self, text);
 
-        let mut actions: Vec<ReplacementCandidate> = Vec::new();
+        // Partition trusted and untrusted candidates so untrusted project rules can never exhaust
+        // `MAX_SCAN_SPANS` and cause trusted credentials to fail closed (`LimitExceeded`).
+        let mut trusted_actions: Vec<ReplacementCandidate> = Vec::new();
+        let mut untrusted_actions: Vec<ReplacementCandidate> = Vec::new();
 
         // 1. Trusted one-way replace rules (priority 0, irreversible).
         if mode.scanner_enabled() {
@@ -306,7 +309,7 @@ impl SecretObfuscator {
                 text,
                 &self.config,
                 &existing_placeholder_ranges,
-                &mut actions,
+                &mut trusted_actions,
             )?;
         }
 
@@ -315,6 +318,12 @@ impl SecretObfuscator {
             let guard = self.table.read().unwrap_or_else(PoisonError::into_inner);
             for entry in guard.entries_longest_first() {
                 if !entry.explicit_user_grant && !mode.scanner_enabled() {
+                    continue;
+                }
+                if entry.untrusted_source
+                    && untrusted_actions.len()
+                        >= MAX_SCAN_SPANS.saturating_sub(trusted_actions.len())
+                {
                     continue;
                 }
                 let needle = entry.value.expose_secret();
@@ -343,12 +352,14 @@ impl SecretObfuscator {
                             },
                         };
                         if entry.untrusted_source {
-                            if actions.len() >= MAX_SCAN_SPANS {
+                            if untrusted_actions.len()
+                                >= MAX_SCAN_SPANS.saturating_sub(trusted_actions.len())
+                            {
                                 break;
                             }
-                            actions.push(candidate);
+                            untrusted_actions.push(candidate);
                         } else {
-                            push_replacement_candidate(&mut actions, candidate)?;
+                            push_replacement_candidate(&mut trusted_actions, candidate)?;
                         }
                     }
                     offset = end;
@@ -386,19 +397,31 @@ impl SecretObfuscator {
                         kind: span.kind,
                         friendly_name: span.friendly_name,
                         untrusted_source: span.untrusted,
+                        redact_if_short: span.truncated_tail,
                     },
                 };
                 if span.untrusted {
-                    if actions.len() < MAX_SCAN_SPANS {
-                        actions.push(candidate);
+                    if untrusted_actions.len()
+                        < MAX_SCAN_SPANS.saturating_sub(trusted_actions.len())
+                    {
+                        untrusted_actions.push(candidate);
                     }
                 } else {
-                    push_replacement_candidate(&mut actions, candidate)?;
+                    push_replacement_candidate(&mut trusted_actions, candidate)?;
                 }
             }
         }
 
-        if actions.is_empty() {
+        // Admit untrusted project candidates strictly into remaining capacity after all trusted
+        // candidates across Steps 1–3 have been collected.
+        let remaining_untrusted_capacity = MAX_SCAN_SPANS.saturating_sub(trusted_actions.len());
+        trusted_actions.extend(
+            untrusted_actions
+                .into_iter()
+                .take(remaining_untrusted_capacity),
+        );
+
+        if trusted_actions.is_empty() {
             return Ok(ObfuscatedText {
                 text: text.to_owned(),
                 replacements_made: 0,
@@ -406,7 +429,7 @@ impl SecretObfuscator {
             });
         }
 
-        let resolved = resolve_candidate_overlaps(actions, &existing_placeholder_ranges);
+        let resolved = resolve_candidate_overlaps(trusted_actions, &existing_placeholder_ranges);
         let mut out = String::with_capacity(text.len());
         let mut placeholders_used: Vec<SecretPlaceholder> = Vec::new();
         let mut seen_placeholders: HashSet<SecretPlaceholder> = HashSet::new();
@@ -433,11 +456,18 @@ impl SecretObfuscator {
                     kind,
                     friendly_name,
                     untrusted_source,
+                    redact_if_short,
                 } => {
                     let Some(raw_slice) = text.get(candidate.start..candidate.end) else {
                         cursor = candidate.end;
                         continue;
                     };
+                    if redact_if_short && raw_slice.len() < MIN_OBFUSCATE_SECRET_LEN {
+                        out.push_str("[REDACTED]");
+                        replacements_made = replacements_made.saturating_add(1);
+                        cursor = candidate.end;
+                        continue;
+                    }
                     let secret_val = SecretValue::new(raw_slice)?;
                     let placeholder = {
                         let mut guard = self.table.write().unwrap_or_else(PoisonError::into_inner);

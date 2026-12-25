@@ -1,5 +1,5 @@
 //! CLI (`oms secrets set|list|delete|rename|scan|status`) and slash (`/secrets`) command parsing
-//! and structured execution (`[P1-26]`, `CS-34`, `CS-54`, `R19`).
+//! and structured execution (`CS-34`, `CS-54`, `R19`).
 //!
 //! Secret values are NEVER accepted as positional CLI or slash command arguments so credentials
 //! never leak into shell history, process lists, or command transcripts.

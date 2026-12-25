@@ -1,4 +1,4 @@
-//! Integration tests for `[P1-26]` reversible HMAC-keyed `SecretObfuscator` and capability-gated
+//! Integration tests for reversible HMAC-keyed `SecretObfuscator` and capability-gated
 //! `deobfuscate_tool_arguments`.
 
 use std::{collections::BTreeMap, fmt::Write as _};

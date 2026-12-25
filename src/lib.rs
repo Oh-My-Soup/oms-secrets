@@ -1,11 +1,11 @@
 //! `oms-secrets` — Reversible HMAC-keyed secret obfuscation, credential scanners, `.oms/secrets.yml`
-//! rules/allowlists, and OS-keychain-encrypted `@s:<name>` user secret storage for OMS (`[P1-26]`).
+//! rules/allowlists, and OS-keychain-encrypted `@s:<name>` user secret storage for OMS.
 //!
 //! # Security & Architectural Guarantees (RFC-0001, RFC-0002)
 //! - `#![forbid(unsafe_code)]`: pure-Rust implementation across all modules (`CS-15`, `CS-64`).
 //! - `#![warn(clippy::arithmetic_side_effects)]`: checked/saturating arithmetic on all bounds and
 //!   counts (`CS-36`).
-//! - **Ephemeral Per-Session HMAC-SHA256 Obfuscation (`[P1-26]`)**: [`SecretObfuscator`] replaces
+//! - **Ephemeral Per-Session HMAC-SHA256 Obfuscation**: [`SecretObfuscator`] replaces
 //!   registered and pattern-matched credentials in outbound tool outputs and file reads with
 //!   deterministic `OMS_SECRET_<KIND>_<16hex>` tokens stored in a zeroizing bi-directional table
 //!   so the model NEVER observes raw secrets (`R19`, `CS-54`, `CS-56`).

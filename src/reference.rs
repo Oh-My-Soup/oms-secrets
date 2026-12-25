@@ -1,4 +1,4 @@
-//! `@s:<name>` reference parser and session placeholder resolver (`[P1-26]`, `R19`, `CS-54`).
+//! `@s:<name>` reference parser and session placeholder resolver (`R19`, `CS-54`).
 //!
 //! Recognizes explicit `@s:<name>` secret references at token boundaries (never matching inside
 //! email addresses like `alice@s:example.com`), validates canonical [`SecretName`] identifiers,

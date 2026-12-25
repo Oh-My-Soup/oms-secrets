@@ -1,4 +1,4 @@
-//! Capability-gated lossless tool argument deobfuscation (`[P1-26]`, `CS-34`, `CS-54`, `R19`).
+//! Capability-gated lossless tool argument deobfuscation (`CS-34`, `CS-54`, `R19`).
 //!
 //! Restores `OMS_SECRET_<KIND>_<16hex>` placeholders ONLY when BOTH the target sink classification
 //! and the presented [`oms_contracts::CapabilitySpec`] explicitly authorize secret restoration

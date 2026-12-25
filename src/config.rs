@@ -1,4 +1,4 @@
-//! Declarative `.oms/secrets.yml` rule and allowlist configuration loader (`[P1-26]`).
+//! Declarative `.oms/secrets.yml` rule and allowlist configuration loader.
 //!
 //! Supports both:
 //! - Structured mapping documents (`mode`, `scan_env`, `scan_high_entropy_env`,
@@ -275,13 +275,13 @@ impl SecretAllowlist {
     /// Add a relative path glob exempted from file scans (e.g. `docs/examples/**`).
     ///
     /// Normalizes `\` path separators to `/`, trims leading `./`, and rejects absolute paths,
-    /// Windows drive prefixes, `..` traversals, NUL bytes, and leading `!` negation patterns
-    /// fail-closed.
+    /// Windows drive prefixes, empty or `.` segments, `..` traversals, NUL bytes, and leading `!`
+    /// negation patterns fail-closed.
     pub fn add_path_glob(&mut self, glob: impl Into<String>) -> Result<(), SecretsError> {
         let normalized = normalize_path_glob(&glob.into());
         if !is_safe_relative_glob(&normalized) {
             return Err(SecretsError::InvalidConfig {
-                reason: "allowlist path glob must be a non-empty relative path without `..`, leading `/`, NUL bytes, or `!` negation"
+                reason: "allowlist path glob must be a non-empty relative path without empty or `.` segments, `..`, leading `/`, NUL bytes, or `!` negation"
                     .to_owned(),
             });
         }
@@ -386,6 +386,9 @@ fn is_safe_relative_glob(glob: &str) -> bool {
         && !glob.contains("..")
         && !glob.bytes().any(|byte| byte == 0)
         && !has_windows_drive_prefix(glob)
+        && !glob
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
 }
 
 fn normalize_relative_candidate_path(relative_path: &str) -> Option<String> {

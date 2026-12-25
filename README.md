@@ -12,7 +12,7 @@ providers, transcripts, logs, shell subprocesses, or unauthorized network sinks 
 
 - **`#![forbid(unsafe_code)]`**: 100% pure-Rust implementation with zero `unsafe` blocks (`CS-15`,
   `CS-64`).
-- **Ephemeral Per-Session HMAC-SHA256 `SecretObfuscator` (`[P1-26]`)**:
+- **Ephemeral Per-Session HMAC-SHA256 `SecretObfuscator`**:
   - Generates a fresh 256-bit OS CSPRNG key per session (`SessionHmacKey`) and maps every detected
     or registered secret to a deterministic, opaque `OMS_SECRET_<KIND>_<16hex>` placeholder stored
     in a zeroizing bi-directional table.

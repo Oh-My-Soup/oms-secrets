@@ -44,6 +44,9 @@ pub struct DetectedSecretSpan {
     pub(crate) untrusted: bool,
     /// True when matched by a built-in vendor credential pattern.
     pub(crate) from_builtin: bool,
+    /// True when this span is a remainder tail trimmed from a partially overlapping trusted span
+    /// whose merged length exceeded [`MAX_SECRET_VALUE_BYTES`].
+    pub(crate) truncated_tail: bool,
 }
 
 impl fmt::Debug for DetectedSecretSpan {
@@ -176,6 +179,7 @@ impl CredentialScanner {
                             priority: pattern.priority,
                             untrusted: false,
                             from_builtin: true,
+                            truncated_tail: false,
                         },
                     )?;
                 }
@@ -237,6 +241,7 @@ impl CredentialScanner {
                                 priority: 0,
                                 untrusted: untrusted_only,
                                 from_builtin: false,
+                                truncated_tail: false,
                             };
                             if untrusted_only {
                                 if raw_spans.len() >= MAX_SCAN_SPANS {
@@ -269,6 +274,7 @@ impl CredentialScanner {
                             priority: 0,
                             untrusted: untrusted_only,
                             from_builtin: false,
+                            truncated_tail: false,
                         };
                         if untrusted_only {
                             if raw_spans.len() >= MAX_SCAN_SPANS {
@@ -319,6 +325,7 @@ impl CredentialScanner {
                         priority: 5,
                         untrusted: false,
                         from_builtin: false,
+                        truncated_tail: false,
                     },
                 )?;
             }
@@ -348,6 +355,7 @@ impl CredentialScanner {
                             priority: 4,
                             untrusted: false,
                             from_builtin: false,
+                            truncated_tail: false,
                         },
                     )?;
                 }
@@ -433,7 +441,8 @@ fn push_detected_span(
 
 /// Deterministically resolve overlapping spans in `O(N log N)` time: trusted spans run first
 /// ordered by longest match, then lowest `priority`, then earliest start offset (merging partial
-/// overlaps within [`MAX_SECRET_VALUE_BYTES`]); untrusted spans may only occupy disjoint gaps.
+/// overlaps within [`MAX_SECRET_VALUE_BYTES`], or emitting uncovered tails when merging would
+/// exceed [`MAX_SECRET_VALUE_BYTES`]); untrusted spans may only occupy disjoint gaps.
 pub(crate) fn deduplicate_spans(
     text: &str,
     spans: Vec<DetectedSecretSpan>,
@@ -502,34 +511,83 @@ pub(crate) fn deduplicate_spans(
 
         let mut merged_start = candidate.start;
         let mut merged_end = candidate.end;
-        let mut winner = candidate;
+        let mut winning_len = candidate.end.saturating_sub(candidate.start);
+        let mut winning_priority = candidate.priority;
+        let mut winning_start = candidate.start;
+        let mut winning_kind = candidate.kind;
+        let mut winning_rule_name = candidate.rule_name.clone();
+        let mut winning_friendly_name = candidate.friendly_name.clone();
+        let mut winning_from_builtin = candidate.from_builtin;
+        let mut all_truncated_tail = candidate.truncated_tail;
+
         for key in &keys {
             let Some(existing) = accepted.get(key) else {
                 continue;
             };
             merged_start = merged_start.min(existing.start);
             merged_end = merged_end.max(existing.end);
+            all_truncated_tail &= existing.truncated_tail;
             let existing_len = existing.end.saturating_sub(existing.start);
-            let winner_len = winner.end.saturating_sub(winner.start);
-            if existing_len > winner_len
-                || (existing_len == winner_len && existing.priority < winner.priority)
-            {
-                winner.kind = existing.kind;
-                winner.rule_name.clone_from(&existing.rule_name);
-                winner.friendly_name.clone_from(&existing.friendly_name);
-                winner.priority = existing.priority;
-                winner.from_builtin = existing.from_builtin;
+            let existing_wins = existing_len > winning_len
+                || (existing_len == winning_len
+                    && (existing.priority < winning_priority
+                        || (existing.priority == winning_priority
+                            && existing.start < winning_start)));
+            if existing_wins {
+                winning_len = existing_len;
+                winning_priority = existing.priority;
+                winning_start = existing.start;
+                winning_kind = existing.kind;
+                winning_rule_name.clone_from(&existing.rule_name);
+                winning_friendly_name.clone_from(&existing.friendly_name);
+                winning_from_builtin = existing.from_builtin;
             }
         }
+
         if merged_end.saturating_sub(merged_start) <= MAX_SECRET_VALUE_BYTES {
             for key in &keys {
                 accepted.remove(key);
             }
             let merged_slice = text.get(merged_start..merged_end).unwrap_or("");
-            winner.start = merged_start;
-            winner.end = merged_end;
-            winner.masked_preview = masked_secret_preview(merged_slice);
-            accepted.insert(merged_start, winner);
+            accepted.insert(
+                merged_start,
+                DetectedSecretSpan {
+                    start: merged_start,
+                    end: merged_end,
+                    kind: winning_kind,
+                    rule_name: winning_rule_name,
+                    masked_preview: masked_secret_preview(merged_slice),
+                    friendly_name: winning_friendly_name,
+                    priority: winning_priority,
+                    untrusted: false,
+                    from_builtin: winning_from_builtin,
+                    truncated_tail: all_truncated_tail,
+                },
+            );
+        } else {
+            let blockers: Vec<(usize, usize)> = keys
+                .iter()
+                .filter_map(|key| accepted.get(key).map(|entry| (entry.start, entry.end)))
+                .collect();
+            let uncovered = subtract_sorted_ranges(candidate.start, candidate.end, &blockers);
+            for (sub_start, sub_end) in uncovered {
+                let tail_slice = text.get(sub_start..sub_end).unwrap_or("");
+                accepted.insert(
+                    sub_start,
+                    DetectedSecretSpan {
+                        start: sub_start,
+                        end: sub_end,
+                        kind: candidate.kind,
+                        rule_name: candidate.rule_name.clone(),
+                        masked_preview: masked_secret_preview(tail_slice),
+                        friendly_name: candidate.friendly_name.clone(),
+                        priority: candidate.priority,
+                        untrusted: false,
+                        from_builtin: candidate.from_builtin,
+                        truncated_tail: true,
+                    },
+                );
+            }
         }
     }
 
@@ -552,6 +610,36 @@ pub(crate) fn deduplicate_spans(
     }
 
     accepted.into_values().collect()
+}
+
+fn subtract_sorted_ranges(
+    start: usize,
+    end: usize,
+    blockers: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut cursor = start;
+    let mut out = Vec::new();
+    let first = blockers.partition_point(|&(_, block_end)| block_end <= start);
+    if let Some(tail) = blockers.get(first..) {
+        for &(block_start, block_end) in tail {
+            if block_start >= end {
+                break;
+            }
+            if block_start > cursor {
+                out.push((cursor, block_start));
+            }
+            if block_end > cursor {
+                cursor = block_end;
+            }
+            if cursor >= end {
+                break;
+            }
+        }
+    }
+    if cursor < end {
+        out.push((cursor, end));
+    }
+    out
 }
 
 /// Refuse user-supplied secret names that resemble credentials or contain the secret value itself.
