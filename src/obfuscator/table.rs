@@ -1,0 +1,283 @@
+//! Zeroizing bi-directional HMAC-SHA256 session table mapping secrets <-> `OMS_SECRET_<KIND>_<16hex>`.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+};
+
+use hmac::{Hmac, Mac as _};
+use sha2::Sha256;
+use zeroize::Zeroize as _;
+
+use crate::{
+    error::SecretsError,
+    types::{
+        MAX_SESSION_SECRETS, PLACEHOLDER_HEX_LEN, SecretKind, SecretName, SecretPlaceholder,
+        SecretValue, SessionHmacKey, name_overlaps_secret_value, sanitize_kind_label,
+    },
+};
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Domain-separation prefix for keyed lookup digests inside the session table.
+const LOOKUP_HMAC_DOMAIN: &[u8] = b"oms-secrets:lookup:v1\0";
+
+/// Domain-separation prefix for deterministic `OMS_SECRET_<KIND>_<16hex>` placeholder derivation.
+const PLACEHOLDER_HMAC_DOMAIN: &[u8] = b"oms-secrets:placeholder:v1\0";
+
+/// Maximum collision-resolution probe attempts for a 64-bit truncated HMAC tag.
+const MAX_COLLISION_PROBES: u32 = 64;
+
+/// Lowercase ASCII hexadecimal digits.
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// One entry stored inside the session bi-directional table.
+pub(super) struct SessionSecretEntry {
+    pub(super) value: SecretValue,
+    pub(super) placeholder: SecretPlaceholder,
+    pub(super) name: Option<SecretName>,
+    pub(super) explicit_user_grant: bool,
+}
+
+impl Drop for SessionSecretEntry {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
+}
+
+/// Zeroizing bi-directional mapping between raw secrets and ephemeral HMAC-keyed placeholders.
+///
+/// Raw secrets are stored exclusively inside [`SecretValue`] slots and indexed by keyed
+/// HMAC-SHA256 digests so dropping the table leaves no unzeroized secret copies in map keys.
+pub(super) struct SessionSecretTable {
+    hmac_key: SessionHmacKey,
+    entries: Vec<SessionSecretEntry>,
+    digest_index: HashMap<[u8; 32], Vec<usize>>,
+    placeholder_index: HashMap<SecretPlaceholder, usize>,
+    name_index: BTreeMap<SecretName, usize>,
+}
+
+impl fmt::Debug for SessionSecretTable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SessionSecretTable")
+            .field("entry_count", &self.entries.len())
+            .field("named_count", &self.name_index.len())
+            .field("hmac_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SessionSecretTable {
+    fn drop(&mut self) {
+        self.hmac_key.zeroize();
+        for entry in &mut self.entries {
+            entry.value.zeroize();
+        }
+        self.entries.clear();
+        self.digest_index.clear();
+        self.placeholder_index.clear();
+        self.name_index.clear();
+    }
+}
+
+impl SessionSecretTable {
+    pub(super) fn new(hmac_key: SessionHmacKey) -> Self {
+        Self {
+            hmac_key,
+            entries: Vec::new(),
+            digest_index: HashMap::new(),
+            placeholder_index: HashMap::new(),
+            name_index: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn named_count(&self) -> usize {
+        self.name_index.len()
+    }
+
+    /// Register or look up a reversible secret in the session table, returning its deterministic
+    /// `OMS_SECRET_<KIND>_<16hex>` placeholder.
+    pub(super) fn register_reversible(
+        &mut self,
+        value: SecretValue,
+        kind: SecretKind,
+        friendly_name: Option<&str>,
+        name: Option<SecretName>,
+        explicit_user_grant: bool,
+    ) -> Result<SecretPlaceholder, SecretsError> {
+        let digest = self.compute_lookup_digest(value.expose_secret())?;
+
+        // Reuse existing placeholder if this exact secret value is already registered in-session.
+        if let Some(indices) = self.digest_index.get(&digest) {
+            for &slot_index in indices {
+                if let Some(existing) = self.entries.get_mut(slot_index) {
+                    if existing.value == value {
+                        if explicit_user_grant {
+                            existing.explicit_user_grant = true;
+                        }
+                        if let Some(secret_name) = name {
+                            if existing.name.is_none() {
+                                existing.name = Some(secret_name.clone());
+                            }
+                            self.name_index.insert(secret_name, slot_index);
+                        }
+                        return Ok(existing.placeholder.clone());
+                    }
+                }
+            }
+        }
+
+        if self.entries.len() >= MAX_SESSION_SECRETS {
+            return Err(SecretsError::LimitExceeded {
+                resource: "session_secrets",
+                limit: MAX_SESSION_SECRETS,
+            });
+        }
+
+        let label = self.select_safe_label(kind, friendly_name, value.expose_secret());
+        let placeholder = self.derive_unique_placeholder(&label, value.expose_secret())?;
+        let slot_index = self.entries.len();
+
+        if let Some(secret_name) = &name {
+            self.name_index.insert(secret_name.clone(), slot_index);
+        }
+        self.placeholder_index
+            .insert(placeholder.clone(), slot_index);
+        self.digest_index
+            .entry(digest)
+            .or_default()
+            .push(slot_index);
+        self.entries.push(SessionSecretEntry {
+            value,
+            placeholder: placeholder.clone(),
+            name,
+            explicit_user_grant,
+        });
+
+        Ok(placeholder)
+    }
+
+    /// Resolve a placeholder back to its exact [`SecretValue`], if present in this session.
+    pub(super) fn lookup_by_placeholder(
+        &self,
+        placeholder: &SecretPlaceholder,
+    ) -> Option<&SecretValue> {
+        let &slot_index = self.placeholder_index.get(placeholder)?;
+        self.entries.get(slot_index).map(|entry| &entry.value)
+    }
+
+    /// Resolve a registered `@s:<name>` secret to its placeholder without exposing raw bytes.
+    pub(super) fn lookup_placeholder_by_name(
+        &self,
+        name: &SecretName,
+    ) -> Option<SecretPlaceholder> {
+        let &slot_index = self.name_index.get(name)?;
+        self.entries
+            .get(slot_index)
+            .map(|entry| entry.placeholder.clone())
+    }
+
+    /// Check whether `placeholder` is an active token owned by this session table.
+    pub(super) fn contains_placeholder(&self, placeholder: &SecretPlaceholder) -> bool {
+        self.placeholder_index.contains_key(placeholder)
+    }
+
+    /// Iterate all registered entries sorted descending by secret byte length so longer secrets
+    /// match ahead of shorter substrings.
+    pub(super) fn entries_longest_first(&self) -> Vec<&SessionSecretEntry> {
+        let mut refs: Vec<&SessionSecretEntry> = self.entries.iter().collect();
+        refs.sort_by(|left, right| {
+            right
+                .value
+                .len()
+                .cmp(&left.value.len())
+                .then_with(|| left.placeholder.as_str().cmp(right.placeholder.as_str()))
+        });
+        refs
+    }
+
+    fn select_safe_label(
+        &self,
+        kind: SecretKind,
+        friendly_name: Option<&str>,
+        raw_secret: &str,
+    ) -> String {
+        let Some(candidate) = friendly_name.and_then(sanitize_kind_label) else {
+            return kind.as_token_label().to_owned();
+        };
+        if name_overlaps_secret_value(&candidate, raw_secret) {
+            return kind.as_token_label().to_owned();
+        }
+        let collides_existing = self
+            .entries
+            .iter()
+            .any(|entry| name_overlaps_secret_value(&candidate, entry.value.expose_secret()));
+        if collides_existing {
+            return kind.as_token_label().to_owned();
+        }
+        candidate
+    }
+
+    fn compute_lookup_digest(&self, raw_secret: &str) -> Result<[u8; 32], SecretsError> {
+        let mut mac = HmacSha256::new_from_slice(self.hmac_key.as_bytes())
+            .map_err(|_| SecretsError::Crypto("invalid HMAC-SHA256 key length".to_owned()))?;
+        mac.update(LOOKUP_HMAC_DOMAIN);
+        mac.update(raw_secret.as_bytes());
+        let finalized = mac.finalize().into_bytes();
+        let digest: [u8; 32] = finalized
+            .as_slice()
+            .try_into()
+            .map_err(|_| SecretsError::Crypto("unexpected HMAC-SHA256 digest length".to_owned()))?;
+        Ok(digest)
+    }
+
+    fn derive_unique_placeholder(
+        &self,
+        label: &str,
+        raw_secret: &str,
+    ) -> Result<SecretPlaceholder, SecretsError> {
+        for counter in 0..MAX_COLLISION_PROBES {
+            let mut mac = HmacSha256::new_from_slice(self.hmac_key.as_bytes())
+                .map_err(|_| SecretsError::Crypto("invalid HMAC-SHA256 key length".to_owned()))?;
+            mac.update(PLACEHOLDER_HMAC_DOMAIN);
+            mac.update(label.as_bytes());
+            mac.update(&[0]);
+            mac.update(raw_secret.as_bytes());
+            mac.update(&counter.to_le_bytes());
+            let digest = mac.finalize().into_bytes();
+            let hex = encode_first_8_bytes_hex(digest.as_slice())?;
+            let candidate = SecretPlaceholder::from_parts(label, &hex)?;
+            if !self.placeholder_index.contains_key(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err(SecretsError::Crypto(
+            "failed to derive collision-free session placeholder".to_owned(),
+        ))
+    }
+}
+
+fn encode_first_8_bytes_hex(digest: &[u8]) -> Result<String, SecretsError> {
+    let prefix = digest
+        .get(..8)
+        .ok_or_else(|| SecretsError::Crypto("HMAC digest shorter than 8 bytes".to_owned()))?;
+    let mut hex = String::with_capacity(PLACEHOLDER_HEX_LEN);
+    for &byte in prefix {
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0F);
+        let Some(&hi_ch) = HEX_DIGITS.get(hi) else {
+            return Err(SecretsError::Crypto("hex nibble out of range".to_owned()));
+        };
+        let Some(&lo_ch) = HEX_DIGITS.get(lo) else {
+            return Err(SecretsError::Crypto("hex nibble out of range".to_owned()));
+        };
+        hex.push(char::from(hi_ch));
+        hex.push(char::from(lo_ch));
+    }
+    Ok(hex)
+}
