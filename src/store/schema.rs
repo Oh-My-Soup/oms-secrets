@@ -224,7 +224,14 @@ fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(sidecar)
 }
 
-fn prepare_private_db_path_locked(path: &Path) -> Result<(), SecretsError> {
+fn prepare_private_db_path_locked(path: &Path) -> Result<PathBuf, SecretsError> {
+    let file_name = path.file_name().ok_or_else(|| SecretsError::Database {
+        context: "open secrets database",
+        message: format!(
+            "secrets database path `{}` has no valid file name",
+            path.display()
+        ),
+    })?;
     let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
     let parent_existed = match parent {
         Some(dir) => inspect_parent_ancestors(dir)?,
@@ -258,11 +265,26 @@ fn prepare_private_db_path_locked(path: &Path) -> Result<(), SecretsError> {
         }
     }
 
-    match private::create_new_file(path).map(drop) {
+    // Canonicalize only the verified parent directory (resolving macOS depth-1 OS symlinks such
+    // as `/var -> /private/var` and stripping Windows `\\?\` prefixes) and join the uncanonicalized
+    // leaf filename so `SQLITE_OPEN_NOFOLLOW`, file creation, and sidecar checks still reject leaf
+    // and `-wal`/`-shm`/`-journal` symlinks fail-closed.
+    let parent_dir = parent.unwrap_or_else(|| Path::new("."));
+    let canonical_parent = canonicalize(parent_dir).map_err(|source| SecretsError::Io {
+        context: "canonicalize secrets database parent directory",
+        source,
+    })?;
+    let open_path = canonical_parent.join(file_name);
+
+    match private::create_new_file(&open_path).map(drop) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            let _ = validate_optional_regular_file(path, "open secrets database", "database path")?;
-            private::restrict_existing(path).map_err(|source| SecretsError::Io {
+            let _ = validate_optional_regular_file(
+                &open_path,
+                "open secrets database",
+                "database path",
+            )?;
+            private::restrict_existing(&open_path).map_err(|source| SecretsError::Io {
                 context: "restrict secrets database permissions",
                 source,
             })?;
@@ -275,24 +297,30 @@ fn prepare_private_db_path_locked(path: &Path) -> Result<(), SecretsError> {
         }
     }
 
-    validate_sqlite_sidecars(path, "open secrets database")
+    validate_sqlite_sidecars(&open_path, "open secrets database")?;
+    Ok(open_path)
 }
 
 /// Prepare `path` privately (refusing symlinked ancestors, untrusted parent directories,
 /// symlinked/non-regular database files or `-wal`/`-shm`/`-journal` sidecars) and open the
 /// `SQLite` connection with `SQLITE_OPEN_NOFOLLOW` while holding [`CREATE_LOCK`] (`CS-21`).
-pub(super) fn open_private_db_connection(path: &Path) -> Result<Connection, SecretsError> {
+///
+/// Returns the opened connection alongside the resolved path (canonicalized verified parent
+/// directory joined with the uncanonicalized leaf filename) for subsequent sidecar hardening.
+pub(super) fn open_private_db_connection(
+    path: &Path,
+) -> Result<(Connection, PathBuf), SecretsError> {
     let _guard = CREATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    prepare_private_db_path_locked(path)?;
+    let open_path = prepare_private_db_path_locked(path)?;
 
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    match Connection::open_with_flags(path, flags) {
-        Ok(conn) => Ok(conn),
+    match Connection::open_with_flags(&open_path, flags) {
+        Ok(conn) => Ok((conn, open_path)),
         Err(error) => {
-            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            if fs::symlink_metadata(&open_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
                 return Err(SecretsError::Database {
                     context: "open secrets database",
                     message: "refusing symlink path for secrets database".to_owned(),
@@ -480,5 +508,122 @@ pub(super) fn db_error(context: &'static str, error: &rusqlite::Error) -> Secret
     SecretsError::Database {
         context,
         message: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::Path};
+
+    use tempfile::TempDir;
+
+    use super::{canonicalize, open_private_db_connection};
+    use crate::error::SecretsError;
+
+    #[test]
+    fn open_private_db_connection_canonicalizes_verified_parent_and_rejects_leaf_symlinks() {
+        let temp = TempDir::new().unwrap();
+        let nested_parent = temp.path().join("nested").join("secrets-dir");
+        let db_path = nested_parent.join("secrets.db");
+
+        let (conn, open_path) = open_private_db_connection(&db_path).unwrap();
+        let expected_open_path = canonicalize(&nested_parent).unwrap().join("secrets.db");
+        assert_eq!(open_path, expected_open_path);
+        conn.close().unwrap();
+
+        // Reopening an existing database returns the same canonicalized-parent path.
+        let (reopened_conn, reopened_path) = open_private_db_connection(&db_path).unwrap();
+        assert_eq!(reopened_path, expected_open_path);
+        reopened_conn.close().unwrap();
+
+        // Paths with redundant parent traversal across verified real directories canonicalize the
+        // parent while keeping the leaf filename intact.
+        let sibling_dir = temp.path().join("nested").join("sibling");
+        fs::create_dir_all(&sibling_dir).unwrap();
+        let dotdot_path = sibling_dir
+            .join("..")
+            .join("secrets-dir")
+            .join("secrets.db");
+        let (dotdot_conn, dotdot_open_path) = open_private_db_connection(&dotdot_path).unwrap();
+        assert_eq!(dotdot_open_path, expected_open_path);
+        dotdot_conn.close().unwrap();
+
+        // Paths without a valid file name fail closed before touching SQLite.
+        assert!(matches!(
+            open_private_db_connection(&temp.path().join("..")),
+            Err(SecretsError::Database {
+                context: "open secrets database",
+                ..
+            })
+        ));
+        assert!(matches!(
+            open_private_db_connection(Path::new("")),
+            Err(SecretsError::Database {
+                context: "open secrets database",
+                ..
+            })
+        ));
+        assert!(matches!(
+            open_private_db_connection(Path::new(".")),
+            Err(SecretsError::Database {
+                context: "open secrets database",
+                ..
+            })
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            use super::sqlite_sidecar_path;
+
+            // Existing and dangling leaf symlinks fail closed inside a verified parent.
+            let outside_target = temp.path().join("outside-target.db");
+            fs::write(&outside_target, b"").unwrap();
+            let linked_leaf = nested_parent.join("linked-leaf.db");
+            symlink(&outside_target, &linked_leaf).unwrap();
+            assert!(matches!(
+                open_private_db_connection(&linked_leaf),
+                Err(SecretsError::Database {
+                    context: "open secrets database",
+                    ..
+                })
+            ));
+
+            let dangling_leaf = nested_parent.join("dangling-leaf.db");
+            symlink(temp.path().join("missing-target.db"), &dangling_leaf).unwrap();
+            assert!(matches!(
+                open_private_db_connection(&dangling_leaf),
+                Err(SecretsError::Database {
+                    context: "open secrets database",
+                    ..
+                })
+            ));
+
+            // Non-OS symlinked ancestor directories remain rejected before canonicalization.
+            let linked_ancestor = temp.path().join("linked-parent");
+            symlink(&nested_parent, &linked_ancestor).unwrap();
+            assert!(matches!(
+                open_private_db_connection(&linked_ancestor.join("secrets.db")),
+                Err(SecretsError::Database {
+                    context: "open secrets database",
+                    ..
+                })
+            ));
+
+            // Symlinked sidecars remain rejected fail-closed alongside a regular DB leaf.
+            let sidecar_target = temp.path().join("outside-wal.tmp");
+            fs::write(&sidecar_target, b"").unwrap();
+            let wal_symlink = sqlite_sidecar_path(&db_path, "-wal");
+            symlink(&sidecar_target, &wal_symlink).unwrap();
+            assert!(matches!(
+                open_private_db_connection(&db_path),
+                Err(SecretsError::Database {
+                    context: "open secrets database",
+                    ..
+                })
+            ));
+            fs::remove_file(&wal_symlink).unwrap();
+        }
     }
 }

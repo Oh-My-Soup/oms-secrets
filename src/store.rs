@@ -144,13 +144,13 @@ impl UserSecretStore {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, SecretsError> {
         let path = db_path.as_ref();
-        let mut connection = open_private_db_connection(path)?;
+        let (mut connection, open_path) = open_private_db_connection(path)?;
         let master_key =
             key_store.load_or_create_key(&vault_locator.service, &vault_locator.account)?;
         let cipher = SecretVaultCipher::new(master_key);
         let fingerprint = cipher.key_fingerprint()?;
         initialize_connection(&mut connection, true, &fingerprint)?;
-        harden_sqlite_db_files(path)?;
+        harden_sqlite_db_files(&open_path)?;
         Ok(Self {
             connection: Mutex::new(connection),
             cipher: RwLock::new(cipher),
